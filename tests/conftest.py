@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from dewey_service.app import create_app
 from dewey_service.defaults import build_default_config_template
-from dewey_service.settings import Settings, clear_settings_cache
+from dewey_service.settings import Settings, get_settings
 
 
 def explicit_application_settings() -> dict[str, Any]:
@@ -1901,12 +1901,13 @@ def explicit_config_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
             config["share"][key.removeprefix("share_")] = value
     config_path.write_text(yaml.safe_dump(config))
     monkeypatch.setenv("DEWEY_CONFIG", str(config_path))
-    # The application caches deployment settings. Each test selects a new file.
-    clear_settings_cache()
+    # Keep the original cached callable here. Some tests replace the module
+    # attribute with a stand-in until after this fixture is torn down.
+    get_settings.cache_clear()
     try:
         yield config_path
     finally:
-        clear_settings_cache()
+        get_settings.cache_clear()
 
 
 @pytest.fixture
