@@ -112,7 +112,12 @@ def test_standalone_errors_offer_logout_and_preserve_api_errors(
     from tests.support.auth_flow import complete_direct
 
     complete_direct(
-        monkeypatch, client, "operator@staff.example.invalid", "sub-1", "Fixture Operator", ["dewey-readwrite"]
+        monkeypatch,
+        client,
+        "operator@staff.example.invalid",
+        "sub-1",
+        "Fixture Operator",
+        ["dewey-readwrite"],
     )
 
     def fail():

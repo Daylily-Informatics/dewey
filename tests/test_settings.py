@@ -227,7 +227,9 @@ def test_settings_reads_shared_external_broker_env(
     _write_explicit_config(tmp_path)
     monkeypatch.setenv("DAYLILY_AUTH_MODE", "external_broker")
     monkeypatch.setenv("DAYLILY_AUTH_BROKER_SERVICE_ID", "dewey")
-    monkeypatch.setenv("DAYLILY_AUTH_BROKER_LOGIN_URL", "https://dev.login.staff.example.invalid/login")
+    monkeypatch.setenv(
+        "DAYLILY_AUTH_BROKER_LOGIN_URL", "https://dev.login.staff.example.invalid/login"
+    )
     monkeypatch.setenv(
         "DAYLILY_AUTH_BROKER_HANDOFF_EXCHANGE_URL",
         "https://dev.login.staff.example.invalid/api/handoff/exchange",
@@ -237,7 +239,9 @@ def test_settings_reads_shared_external_broker_env(
         "DAYLILY_AUTH_BROKER_CALLBACK_URL",
         "https://localhost:8914/auth/daylily/callback",
     )
-    monkeypatch.setenv("DAYLILY_AUTH_BROKER_LOGOUT_URL", "https://dev.login.staff.example.invalid/logout")
+    monkeypatch.setenv(
+        "DAYLILY_AUTH_BROKER_LOGOUT_URL", "https://dev.login.staff.example.invalid/logout"
+    )
     loaded = load_settings()
 
     assert loaded.auth_mode == "external_broker"

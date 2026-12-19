@@ -83,7 +83,12 @@ def test_cognito_callback_sets_session(monkeypatch, client) -> None:
 
 def test_cognito_callback_rejects_disallowed_email_domain(monkeypatch, client) -> None:
     callback = complete_direct(
-        monkeypatch, client, "operator@outside.invalid", "sub-1", "Operator Example", ["dewey-readwrite"]
+        monkeypatch,
+        client,
+        "operator@outside.invalid",
+        "sub-1",
+        "Operator Example",
+        ["dewey-readwrite"],
     )
 
     assert callback.status_code in {302, 303}

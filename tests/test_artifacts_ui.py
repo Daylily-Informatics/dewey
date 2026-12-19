@@ -420,7 +420,10 @@ def test_artifacts_bulk_directory_limit_and_artifact_set_routes(
     assert set_export_payload["row_count"] == 1
     assert set_export_payload["items"][0]["record_type"] == "artifact_set"
 
-    assert 'data-share-form="personal-set" data-email="operator@staff.example.invalid"' in set_search.text
+    assert (
+        'data-share-form="personal-set" data-email="operator@staff.example.invalid"'
+        in set_search.text
+    )
     set_euid = created_set["artifact_set_euid"]
     set_share = client.post(
         "/api/v1/shares",

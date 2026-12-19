@@ -28,9 +28,7 @@ def is_approved_domain(host: str, approved_suffixes: Iterable[str]) -> bool:
     normalized = _normalize_host(host)
     if not normalized:
         return False
-    return any(
-        normalized == item or normalized.endswith(f".{item}") for item in approved_suffixes
-    )
+    return any(normalized == item or normalized.endswith(f".{item}") for item in approved_suffixes)
 
 
 def is_local_host(host: str) -> bool:

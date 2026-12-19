@@ -197,7 +197,12 @@ def test_favicon_route_redirects_to_svg(client, monkeypatch) -> None:
     from tests.support.auth_flow import complete_direct
 
     complete_direct(
-        monkeypatch, client, "operator@staff.example.invalid", "sub-1", "Fixture Operator", ["dewey-readwrite"]
+        monkeypatch,
+        client,
+        "operator@staff.example.invalid",
+        "sub-1",
+        "Fixture Operator",
+        ["dewey-readwrite"],
     )
     response = client.get("/favicon.ico", follow_redirects=False)
 

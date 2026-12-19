@@ -209,7 +209,9 @@ def test_require_ui_admin_session_requires_admin_role(monkeypatch: pytest.Monkey
 
 def test_resolve_operator_principal_accepts_allowed_email_domain():
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(settings=_settings())))
-    profile = auth_mod.resolve_operator_principal(_verified_login("operator@staff.example.invalid"), request)
+    profile = auth_mod.resolve_operator_principal(
+        _verified_login("operator@staff.example.invalid"), request
+    )
     principal = SessionPrincipal(**profile.context["principal"])
     assert principal.email == "operator@staff.example.invalid"
     assert principal.roles == [Role.READ_ONLY.value]

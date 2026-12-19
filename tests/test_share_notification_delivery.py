@@ -21,7 +21,9 @@ def notification(monkeypatch):
         external_broker_ca_bundle=None,
     )
     monkeypatch.setattr("dewey_service.settings.get_settings", lambda: settings)
-    monkeypatch.setenv("DAYLILY_AUTH_BROKER_SHARE_NOTIFICATION_URL", "https://broker.invalid/notify")
+    monkeypatch.setenv(
+        "DAYLILY_AUTH_BROKER_SHARE_NOTIFICATION_URL", "https://broker.invalid/notify"
+    )
     post = Mock()
     monkeypatch.setattr("dewey_service.services.share_notifications.requests.post", post)
     with actor():

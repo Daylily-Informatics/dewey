@@ -10,7 +10,12 @@ def _login_user(monkeypatch, client) -> None:
     from tests.support.auth_flow import complete_direct
 
     callback = complete_direct(
-        monkeypatch, client, "owner@staff.example.invalid", "sub-johnm", "Fixture Operator", ["dewey-readwrite"]
+        monkeypatch,
+        client,
+        "owner@staff.example.invalid",
+        "sub-johnm",
+        "Fixture Operator",
+        ["dewey-readwrite"],
     )
     assert callback.status_code == 303
 

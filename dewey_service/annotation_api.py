@@ -121,8 +121,7 @@ async def delegated(request, operation, resource, *, calling_service="kahlo"):
             operation == "dewey.atlas-document.preview"
             and claims.get("accession_staff_scope") is None
             and (
-                "daylily:internal-user" not in user.cognito_groups
-                or not is_staff_email(user.email)
+                "daylily:internal-user" not in user.cognito_groups or not is_staff_email(user.email)
             )
         ):
             raise HTTPException(403, "Atlas preview requires a verified internal staff viewer")

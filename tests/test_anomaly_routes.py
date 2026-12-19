@@ -114,7 +114,12 @@ def test_admin_page_links_to_anomaly_view(monkeypatch, client) -> None:
     from tests.support.auth_flow import complete_direct
 
     complete_direct(
-        monkeypatch, client, "admin@staff.example.invalid", "sub-admin", "Fixture Operator", ["platform-admin"]
+        monkeypatch,
+        client,
+        "admin@staff.example.invalid",
+        "sub-admin",
+        "Fixture Operator",
+        ["platform-admin"],
     )
 
     response = client.get("/admin")
@@ -131,7 +136,12 @@ def test_admin_page_updates_managed_artifact_bucket(monkeypatch, client, tmp_pat
     from tests.support.auth_flow import complete_direct
 
     complete_direct(
-        monkeypatch, client, "admin@staff.example.invalid", "sub-admin", "Fixture Operator", ["platform-admin"]
+        monkeypatch,
+        client,
+        "admin@staff.example.invalid",
+        "sub-admin",
+        "Fixture Operator",
+        ["platform-admin"],
     )
 
     config_path = tmp_path / "dewey-config-local.yaml"

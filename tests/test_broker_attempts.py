@@ -315,7 +315,12 @@ def test_recipient_logout_cancels_pending_attempts_even_when_grant_revocation_ne
 
 def test_native_invalid_callback_preserves_the_existing_session(client, monkeypatch):
     complete_direct(
-        monkeypatch, client, "operator@staff.example.invalid", "staff", "Operator", ["dewey-readwrite"]
+        monkeypatch,
+        client,
+        "operator@staff.example.invalid",
+        "staff",
+        "Operator",
+        ["dewey-readwrite"],
     )
     response = client.get("/auth/callback?state=late&code=late", follow_redirects=False)
     assert response.headers["location"] == INVALID

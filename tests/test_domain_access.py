@@ -19,7 +19,9 @@ def test_dewey_allows_approved_origin_preflight(client) -> None:
     )
 
     assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == "https://portal.services.example.invalid"
+    assert (
+        response.headers["access-control-allow-origin"] == "https://portal.services.example.invalid"
+    )
 
 
 def test_dewey_rejects_disallowed_origin(client) -> None:

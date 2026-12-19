@@ -401,7 +401,12 @@ def test_browser_share_reference_route_is_removed(client, monkeypatch) -> None:
     from tests.support.auth_flow import complete_direct
 
     complete_direct(
-        monkeypatch, client, "operator@staff.example.invalid", "sub-1", "Fixture Operator", ["dewey-readwrite"]
+        monkeypatch,
+        client,
+        "operator@staff.example.invalid",
+        "sub-1",
+        "Fixture Operator",
+        ["dewey-readwrite"],
     )
     routes = [
         route

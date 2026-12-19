@@ -436,7 +436,12 @@ def test_docs_and_static_runtime_routes_have_direct_request_coverage(client, mon
     from tests.support.auth_flow import complete_direct
 
     complete_direct(
-        monkeypatch, client, "operator@staff.example.invalid", "sub-1", "Fixture Operator", ["dewey-readwrite"]
+        monkeypatch,
+        client,
+        "operator@staff.example.invalid",
+        "sub-1",
+        "Fixture Operator",
+        ["dewey-readwrite"],
     )
     retired = client.get("/previews/retired-fixture.html", follow_redirects=False)
     assert retired.status_code == 410

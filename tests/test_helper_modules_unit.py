@@ -8,7 +8,6 @@ import pytest
 import dewey_service.domain_access as domain_access
 import dewey_service.schema_drift as schema_drift
 
-
 APPROVED = ("operator.example.invalid", "services.example.invalid")
 
 
@@ -19,7 +18,10 @@ def test_domain_host_normalization_and_approval() -> None:
     ) == ("example.operator.example.invalid")
     assert domain_access._normalize_host("localhost:8914") == "localhost"
     assert domain_access._normalize_host("[::1]:8914") == "::1"
-    assert domain_access._normalize_host("https://portal.services.example.invalid./") == "portal.services.example.invalid"
+    assert (
+        domain_access._normalize_host("https://portal.services.example.invalid./")
+        == "portal.services.example.invalid"
+    )
 
     assert domain_access.is_approved_domain("operator.example.invalid", APPROVED) is True
     assert domain_access.is_approved_domain("portal.operator.example.invalid", APPROVED) is True
