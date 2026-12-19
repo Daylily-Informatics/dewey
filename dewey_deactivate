@@ -27,7 +27,7 @@ fi
 
 unset DEWEY_DEPLOYMENT_CODE
 unset DEPLOYMENT_CODE
-unset LSMC_DEPLOYMENT_CODE
+unset DAYLILY_DEPLOYMENT_CODE
 
 unset -f dewey 2>/dev/null || true
 unset -f dewey_deactivate 2>/dev/null || true

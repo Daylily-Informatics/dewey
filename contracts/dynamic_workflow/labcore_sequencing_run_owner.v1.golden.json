@@ -1,12 +1,12 @@
 {
-  "canonical_utf8_base64": "eyJjb250cmFjdF90eXBlIjoiZGV3ZXkubGFiY29yZS1zZXF1ZW5jaW5nLXJ1bi1vd25lci92MSIsImNvbnRyYWN0X3ZlcnNpb24iOjEsImRhdGFzZXRfcmV2aXNpb24iOiIxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwiZGF0YXNldF9yb290X3VyaSI6InMzOi8vbHNtYy1pbnRlcm5hbC10ZXN0L3J1bnMvTS1TUlVOLTAwMDEvIiwiZXhwZWN0ZWRfZmlsZXMiOlt7Im9iamVjdF92ZXJzaW9uX2lkIjoidmVyc2lvbi1pbnRlcm5hbC10ZXN0LTAwMDEiLCJyZWxhdGl2ZV9wYXRoIjoiUnVuSW5mby54bWwiLCJzaGEyNTYiOiI0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0Iiwic2l6ZV9ieXRlcyI6NTEyfSx7Im9iamVjdF92ZXJzaW9uX2lkIjoidmVyc2lvbi1pbnRlcm5hbC10ZXN0LTAwMDIiLCJyZWxhdGl2ZV9wYXRoIjoiZmFzdHEvcmVhZC0xLmZhc3RxLmd6Iiwic2hhMjU2IjoiNTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NSIsInNpemVfYnl0ZXMiOjQwOTZ9XSwiZXh0ZXJuYWxfb2JqZWN0X2lkIjoiTS1TUlVOLTAwMDEiLCJleHRlcm5hbF9vYmplY3RfdHlwZSI6InNlcXVlbmNpbmdfcnVuIiwiZXh0ZXJuYWxfc3lzdGVtIjoibGFiY29yZSIsImhhc2hfZG9tYWluIjoiZGV3ZXkubGFiY29yZS1zZXF1ZW5jaW5nLXJ1bi1vd25lci5yZXF1ZXN0L3YxIiwiaW52ZW50b3J5X3NoYTI1NiI6IjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJsYWJjb3JlX2JpbmRpbmdfcmVjZWlwdF9pZCI6Ik0tU1JVTi1CSU5ESU5HLVJFQ0VJUFQtMDAwMSIsImxhYmNvcmVfYmluZGluZ19yZWNlaXB0X3NoYTI1NiI6IjMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMiLCJsYWJjb3JlX3NlcXVlbmNpbmdfcnVuX2V1aWQiOiJNLVNSVU4tMDAwMSIsInBsYXRmb3JtIjoiSUxNTiIsInByb2Nlc3Npbmdfc2l0ZV9ldWlkIjoiU0lURS1MU01DLTAxIiwicmVsYXRpb25fdHlwZSI6ImxhYmNvcmVfc2VxdWVuY2luZ19ydW4iLCJ0YXJnZXRfZXVpZCI6IkFSVElGQUNULUlOVEVSTkFMLVRFU1QtMDAwMSIsInRhcmdldF90eXBlIjoiYXJ0aWZhY3QiLCJ0ZW5hbnRfZXVpZCI6IlRFTkFOVC1JTlRFUk5BTC1URVNUIn0=",
+  "canonical_utf8_base64": "eyJjb250cmFjdF90eXBlIjoiZGV3ZXkubGFiY29yZS1zZXF1ZW5jaW5nLXJ1bi1vd25lci92MSIsImNvbnRyYWN0X3ZlcnNpb24iOjEsImRhdGFzZXRfcmV2aXNpb24iOiIxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwiZGF0YXNldF9yb290X3VyaSI6InMzOi8vZXhhbXBsZS1kYXRhL3J1bnMvZXhhbXBsZS1ydW4vIiwiZXhwZWN0ZWRfZmlsZXMiOlt7Im9iamVjdF92ZXJzaW9uX2lkIjoidmVyc2lvbi1pbnRlcm5hbC10ZXN0LTAwMDEiLCJyZWxhdGl2ZV9wYXRoIjoiUnVuSW5mby54bWwiLCJzaGEyNTYiOiI0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0Iiwic2l6ZV9ieXRlcyI6NTEyfSx7Im9iamVjdF92ZXJzaW9uX2lkIjoidmVyc2lvbi1pbnRlcm5hbC10ZXN0LTAwMDIiLCJyZWxhdGl2ZV9wYXRoIjoiZmFzdHEvcmVhZC0xLmZhc3RxLmd6Iiwic2hhMjU2IjoiNTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NSIsInNpemVfYnl0ZXMiOjQwOTZ9XSwiZXh0ZXJuYWxfb2JqZWN0X2lkIjoiZXhhbXBsZS1ydW4iLCJleHRlcm5hbF9vYmplY3RfdHlwZSI6InNlcXVlbmNpbmdfcnVuIiwiZXh0ZXJuYWxfc3lzdGVtIjoibGFiY29yZSIsImhhc2hfZG9tYWluIjoiZGV3ZXkubGFiY29yZS1zZXF1ZW5jaW5nLXJ1bi1vd25lci5yZXF1ZXN0L3YxIiwiaW52ZW50b3J5X3NoYTI1NiI6IjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJsYWJjb3JlX2JpbmRpbmdfcmVjZWlwdF9pZCI6ImV4YW1wbGUtcmVjZWlwdC0xIiwibGFiY29yZV9iaW5kaW5nX3JlY2VpcHRfc2hhMjU2IjoiMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMyIsImxhYmNvcmVfc2VxdWVuY2luZ19ydW5fZXVpZCI6ImV4YW1wbGUtcnVuIiwicGxhdGZvcm0iOiJJTE1OIiwicHJvY2Vzc2luZ19zaXRlX2V1aWQiOiJleGFtcGxlLXNpdGUiLCJyZWxhdGlvbl90eXBlIjoibGFiY29yZV9zZXF1ZW5jaW5nX3J1biIsInRhcmdldF9ldWlkIjoiQVJUSUZBQ1QtSU5URVJOQUwtVEVTVC0wMDAxIiwidGFyZ2V0X3R5cGUiOiJhcnRpZmFjdCIsInRlbmFudF9ldWlkIjoiVEVOQU5ULUlOVEVSTkFMLVRFU1QifQ==",
   "contract_type": "dewey.labcore-sequencing-run-owner/v1",
   "hash_domain": "dewey.labcore-sequencing-run-owner.request/v1",
   "normalized": {
     "contract_type": "dewey.labcore-sequencing-run-owner/v1",
     "contract_version": 1,
     "dataset_revision": "1111111111111111111111111111111111111111111111111111111111111111",
-    "dataset_root_uri": "s3://lsmc-internal-test/runs/M-SRUN-0001/",
+    "dataset_root_uri": "s3://example-data/runs/example-run/",
     "expected_files": [
       {
         "object_version_id": "version-internal-test-0001",
@@ -21,19 +21,19 @@
         "size_bytes": 4096
       }
     ],
-    "external_object_id": "M-SRUN-0001",
+    "external_object_id": "example-run",
     "external_object_type": "sequencing_run",
     "external_system": "labcore",
     "hash_domain": "dewey.labcore-sequencing-run-owner.request/v1",
-    "idempotency_key": "f1f089b299dfd7b53e7ed6476ebc09649aea2dba08e22c2c75d9331b14e51c0d",
+    "idempotency_key": "0faa4ece2a77ebfef563b9923195e78a4e4dc2bb389032410eace7c7dfdbdab6",
     "inventory_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
-    "labcore_binding_receipt_id": "M-SRUN-BINDING-RECEIPT-0001",
+    "labcore_binding_receipt_id": "example-receipt-1",
     "labcore_binding_receipt_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
-    "labcore_sequencing_run_euid": "M-SRUN-0001",
+    "labcore_sequencing_run_euid": "example-run",
     "platform": "ILMN",
-    "processing_site_euid": "SITE-LSMC-01",
+    "processing_site_euid": "example-site",
     "relation_type": "labcore_sequencing_run",
-    "request_sha256": "f1f089b299dfd7b53e7ed6476ebc09649aea2dba08e22c2c75d9331b14e51c0d",
+    "request_sha256": "0faa4ece2a77ebfef563b9923195e78a4e4dc2bb389032410eace7c7dfdbdab6",
     "target_euid": "ARTIFACT-INTERNAL-TEST-0001",
     "target_type": "artifact",
     "tenant_euid": "TENANT-INTERNAL-TEST"
@@ -42,7 +42,7 @@
     "contract_type": "dewey.labcore-sequencing-run-owner/v1",
     "contract_version": 1,
     "dataset_revision": "1111111111111111111111111111111111111111111111111111111111111111",
-    "dataset_root_uri": "s3://lsmc-internal-test/runs/M-SRUN-0001",
+    "dataset_root_uri": "s3://example-data/runs/example-run",
     "expected_files": [
       {
         "object_version_id": "version-internal-test-0001",
@@ -57,21 +57,21 @@
         "size_bytes": 4096
       }
     ],
-    "external_object_id": "M-SRUN-0001",
+    "external_object_id": "example-run",
     "external_object_type": "sequencing_run",
     "external_system": "labcore",
     "hash_domain": "dewey.labcore-sequencing-run-owner.request/v1",
     "inventory_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
-    "labcore_binding_receipt_id": "M-SRUN-BINDING-RECEIPT-0001",
+    "labcore_binding_receipt_id": "example-receipt-1",
     "labcore_binding_receipt_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
-    "labcore_sequencing_run_euid": "M-SRUN-0001",
+    "labcore_sequencing_run_euid": "example-run",
     "platform": "ILMN",
-    "processing_site_euid": "SITE-LSMC-01",
+    "processing_site_euid": "example-site",
     "relation_type": "labcore_sequencing_run",
     "target_euid": "ARTIFACT-INTERNAL-TEST-0001",
     "target_type": "artifact",
     "tenant_euid": "TENANT-INTERNAL-TEST"
   },
-  "sha256": "f1f089b299dfd7b53e7ed6476ebc09649aea2dba08e22c2c75d9331b14e51c0d",
+  "sha256": "0faa4ece2a77ebfef563b9923195e78a4e4dc2bb389032410eace7c7dfdbdab6",
   "version": 1
 }

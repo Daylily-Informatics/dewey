@@ -19,6 +19,15 @@ from dewey_service.settings import Settings
 def explicit_application_settings() -> dict[str, Any]:
     """Synthetic, complete application boundaries; never inherited runtime config."""
     return {
+        "registry_staff_domain": "staff.example.invalid",
+        "registry_internal_domains": ["staff.example.invalid"],
+        "share_internal_domains": ["staff.example.invalid", "services.example.invalid"],
+        "network_allowed_domain_suffixes": [
+            "staff.example.invalid",
+            "operator.example.invalid",
+            "services.example.invalid",
+            "science.example.invalid",
+        ],
         "share_application_origin": "https://localhost",
         "share_content_host_suffix": "content.example.test",
         "share_session_generation": "application-test-generation",
@@ -54,6 +63,7 @@ class FakeDeweyService:
         self.artifact_lineage: list[tuple[str, str]] = []
         self.artifact_sets: dict[str, dict[str, Any]] = {}
         self.shares: dict[str, dict[str, Any]] = {}
+        self.share_signin_failures: list[str] = []
         self.share_roots: dict[str, dict[str, Any]] = {}
         self.external_objects: dict[str, dict[str, Any]] = {}
         self.external_relations: list[dict[str, Any]] = []
@@ -980,7 +990,7 @@ class FakeDeweyService:
             "manifest_sha256": "0" * 64,
             "pipeline_plan": [],
             "outbox_event": {
-                "event_type": "lsmc.dewey.sequencer-run.registered.v1",
+                "event_type": "daylily.dewey.sequencer-run.registered.v1",
                 "payload": {"artifact_set_euid": artifact_set_euid},
                 "correlation_id": correlation_id,
             },
@@ -1041,7 +1051,7 @@ class FakeDeweyService:
             "manifest": [],
             "manifest_sha256": "1" * 64,
             "outbox_event": {
-                "event_type": "lsmc.dewey.analysis-results.registered.v1",
+                "event_type": "daylily.dewey.analysis-results.registered.v1",
                 "payload": {"analysis_euid": payload["analysis_euid"]},
                 "correlation_id": correlation_id,
             },
@@ -1148,16 +1158,16 @@ class FakeDeweyService:
         self,
         *,
         target_kind: str,
-        target_euid: str | None,
+        target_euid: str | None = None,
         targets: list[dict[str, Any]] | None = None,
         name: str | None = None,
-        purpose: str | None,
-        owner_email: str | None,
-        allowed_users: list[str] | None,
-        allowed_domains: list[str] | None,
-        allowed_groups: list[str] | None,
-        delivery_modes: list[str] | None,
-        expires_at: str | None,
+        purpose: str | None = None,
+        owner_email: str | None = None,
+        allowed_users: list[str] | None = None,
+        allowed_domains: list[str] | None = None,
+        allowed_groups: list[str] | None = None,
+        delivery_modes: list[str] | None = None,
+        expires_at: str | None = None,
         ttl_seconds: int | None = None,
         idempotency_key: str,
     ):
@@ -1210,7 +1220,8 @@ class FakeDeweyService:
             "allowed_domains": list(allowed_domains or []),
             "allowed_groups": list(allowed_groups or []),
             "delivery_modes": list(delivery_modes or ["gateway"]),
-            "default_signed_ttl_seconds": ttl_seconds or 900,
+            "policy_revision": 1,
+            "activation_generation": 0,
             "member_count": 1,
             "access_count": 0,
             "last_accessed_at": None,
@@ -1230,7 +1241,9 @@ class FakeDeweyService:
 
     def get_share(self, share_euid: str):
         from dewey_service.service import DeweyNotFoundError
+        from dewey_service.share_context import require_share_context
 
+        require_share_context()
         if share_euid not in self.shares:
             raise DeweyNotFoundError(f"Share not found: {share_euid}")
         return dict(self.shares[share_euid])
@@ -1241,8 +1254,14 @@ class FakeDeweyService:
         *,
         revoked_by: str | None,
         reason: str | None = None,
+        policy_revision: int | None = None,
     ):
+        from fastapi import HTTPException
+
         share = self.get_share(share_euid)
+        if policy_revision != share["policy_revision"]:
+            raise HTTPException(409, "The current policy_revision is required")
+        share["policy_revision"] += 1
         share["status"] = "revoked"
         share["revoked_at"] = "2026-03-10T01:00:00Z"
         share["revoked_by"] = revoked_by
@@ -1335,6 +1354,12 @@ class FakeDeweyService:
         if share_root_euid not in self.share_roots:
             raise DeweyNotFoundError(f"Share root not found: {share_root_euid}")
         return dict(self.share_roots[share_root_euid])
+
+    def record_share_signin_failure(self, destination: str) -> None:
+        self.share_signin_failures.append(destination)
+
+    def anomaly_inventory(self, *, limit: int):
+        return self.list_anomalies(limit=limit), len(self.anomalies) > limit
 
     def list_anomalies(self, *, limit: int = 200):
         return list(self.anomalies.values())[:limit]
@@ -1828,6 +1853,11 @@ def explicit_tapdb_test_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
             {
                 "meta": {
                     "config_version": 4,
+                    "issuance_profile": {
+                        "version": 1,
+                        "mode": "canonical",
+                        "template_prefix": "DGX",
+                    },
                     "client_id": "dewey",
                     "database_name": "dewey",
                     "owner_repo_name": "dewey",
@@ -1863,6 +1893,10 @@ def explicit_config_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pat
     config_path = tmp_path / "dewey-config-test.yaml"
     config = yaml.safe_load(build_default_config_template(session_secret_key="test-session-secret"))
     for key, value in explicit_application_settings().items():
+        if key in {"registry_staff_domain", "registry_internal_domains"}:
+            config["registry"][key.removeprefix("registry_")] = value
+        if key == "network_allowed_domain_suffixes":
+            config["network"]["allowed_domain_suffixes"] = value
         if key.startswith("share_"):
             config["share"][key.removeprefix("share_")] = value
     config_path.write_text(yaml.safe_dump(config))
@@ -1886,14 +1920,23 @@ def test_settings(explicit_config_file: Path) -> Settings:
 
 
 @pytest.fixture
-def fake_service() -> FakeDeweyService:
+def fake_service(monkeypatch) -> FakeDeweyService:
+    # The route fixture has no work queue, SQL engine or OCR integration.
+    monkeypatch.setattr("dewey_service.atlas_scan_ocr.drain", lambda service, settings: None)
     return FakeDeweyService()
 
 
 @pytest.fixture
 def client(test_settings: Settings, fake_service: FakeDeweyService) -> TestClient:
     app = create_app(settings=test_settings, service=fake_service)
-    with TestClient(app, base_url=test_settings.share_application_origin) as tc:
+    with TestClient(
+        app,
+        base_url=test_settings.share_application_origin,
+        client=(test_settings.share_trusted_proxy_peer, 4300),
+        headers={
+            test_settings.share_ingress_assertion_header: test_settings.share_ingress_assertion
+        },
+    ) as tc:
         yield tc
 
 

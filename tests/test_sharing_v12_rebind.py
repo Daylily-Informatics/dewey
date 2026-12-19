@@ -138,7 +138,11 @@ def test_rebind_fences_invalid_or_changed_coordinates_before_evidence(monkeypatc
         h.service._registry_query = lambda *args, **kwargs: Rows([target])
     elif failure == "concurrent":
         h.on_expire = lambda instance: instance.json_addl.update(location_revision=2)
-    error = HTTPException if failure in {"stale", "collision", "concurrent"} else ValueError
+    error = (
+        HTTPException
+        if failure in {"stale", "collision", "concurrent", "prefix-version"}
+        else ValueError
+    )
     with actor(), pytest.raises(error) as caught:
         h.service.rebind_artifact_location(
             target.euid,

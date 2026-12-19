@@ -43,3 +43,35 @@ document.getElementById("token-form").onsubmit = async (event) => {
   finally { button.disabled = false; }
 };
 loadTokens().catch(error => { message.textContent = error.message; });
+
+const fontControls = document.getElementById("text-size");
+const fontStatus = document.getElementById("font-message");
+let fontOffset;
+function showTextSize(preference) {
+  fontOffset = preference.font_size_offset_px;
+  document.getElementById("font-offset").textContent = (fontOffset > 0 ? "+" : "") + fontOffset + " px";
+  document.documentElement.style.setProperty("--dayhoff-font-offset", fontOffset + "px");
+}
+fontControls.addEventListener("click", async event => {
+  const button = event.target.closest("[data-step]");
+  if (!button) return;
+  fontControls.disabled = true;
+  const next = button.dataset.step === "reset" ? 0 : fontOffset + Number(button.dataset.step);
+  try {
+    const preference = await accountRequest("/recipient/account", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({font_size_offset_px: next})
+    });
+    showTextSize(preference);
+    fontStatus.textContent = "Text size saved.";
+  } catch (error) {
+    fontStatus.textContent = error.message;
+  } finally {
+    fontControls.disabled = false;
+    button.focus();
+  }
+});
+accountRequest("/recipient/account?view=appearance").then(preference => {
+  showTextSize(preference);
+  fontControls.disabled = false;
+}).catch(error => { fontStatus.textContent = error.message; });

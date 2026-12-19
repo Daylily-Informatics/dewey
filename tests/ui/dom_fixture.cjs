@@ -17,7 +17,7 @@ class Element {
   constructor(document, tag = 'div', attributes = {}) {
     this.document = document; this.tagName = tag.toUpperCase(); this.attributes = {...attributes};
     this.children = []; this.fields = []; this.elements = {}; this.dataset = {}; this.listeners = {};
-    this.disabled = false; this.hidden = false; this.open = false; this.removed = false;
+    this.disabled = Object.hasOwn(attributes, 'disabled'); this.hidden = Object.hasOwn(attributes, 'hidden'); this.open = false; this.removed = false;
     this.value = attributes.value || ''; this.checked = Object.hasOwn(attributes, 'checked');
     this.id = attributes.id; this.name = attributes.name; this.type = attributes.type || '';
     this.selectedOptions = []; this.contentWindow = {}; this._html = ''; this._text = '';
@@ -27,7 +27,14 @@ class Element {
     if (this.id) document.ids.set(this.id, this);
     document.nodes.push(this);
   }
-  append(...nodes) { for (const node of nodes) { node.parentElement = this; this.children.push(node); } }
+  append(...nodes) {
+    for (const child of nodes) {
+      const node = typeof child === 'string' ? {textContent: child} : child;
+      node.parentElement = this;
+      this.children.push(node);
+    }
+  }
+  appendChild(node) { this.append(node); return node; }
   prepend(node) { node.parentElement = this; this.children.unshift(node); }
   replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
   remove() { this.removed = true; if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(n => n !== this); }
@@ -37,16 +44,22 @@ class Element {
   set innerHTML(value) { this._html = String(value); this._text = ''; this.document.markup(this, this._html); }
   insertAdjacentHTML(position, value) { this._html += value; this.document.markup(this, value, this.ownerForm); }
   setAttribute(name, value) { this.attributes[name] = String(value); }
+  hasAttribute(name) { return Object.hasOwn(this.attributes, name); }
   getAttribute(name) { return this.attributes[name] ?? null; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(item => item !== fn); }
   showModal() { this.open = true; }
   close() { this.open = false; for (const fn of this.listeners.close || []) fn({target: this}); }
+  focus() { this.document.activeElement = this; }
   click() { this.document.clicks.push(this); }
   submit() { this.document.submissions.push(this); }
   closest(selector) { return this.document.matches(this, selector) ? this : this.parentElement?.closest(selector) || null; }
   querySelectorAll(selector) {
-    if (selector.startsWith('#')) return [this.document.ids.get(selector.slice(1))].filter(Boolean);
+    if (selector.startsWith('#')) {
+      const [id, descendant] = selector.slice(1).split(' ');
+      const node = this.document.ids.get(id);
+      return descendant ? node?.querySelectorAll(descendant) || [] : [node].filter(Boolean);
+    }
     const candidates = this.tagName === 'FORM' ? this.fields : this.document.nodes;
     return candidates.filter(node => !node.removed && this.document.matches(node, selector));
   }
@@ -61,6 +74,11 @@ function createEnvironment({section = 'Fixture', fetch: responder = () => ({})} 
   document.createElement = tag => new Element(document, tag);
   document.getElementById = id => document.ids.get(id) || null;
   document.matches = (node, selector) => {
+    if (selector.endsWith(':checked')) {
+      if (!node.checked) return false;
+      selector = selector.slice(0, -8);
+    }
+    selector = selector.replace(/=([\w-]+)\]/g, '="$1"]');
     const match = selector.match(/^(\w+)?(?:\[([\w-]+)(?:="([^"]*)")?\])?$/);
     if (match) return (!match[1] || node.tagName.toLowerCase() === match[1]) &&
       (!match[2] || Object.hasOwn(node.attributes, match[2]) && (match[3] === undefined || node.attributes[match[2]] === match[3]));
@@ -86,11 +104,18 @@ function createEnvironment({section = 'Fixture', fetch: responder = () => ({})} 
     for (const match of markup.matchAll(/<input\b([^>]*)>/g)) add('input', match[1]);
     for (const tag of ['textarea', 'select', 'button', 'output'])
       for (const match of markup.matchAll(new RegExp('<' + tag + '\\b([^>]*)>([\\s\\S]*?)<\\/' + tag + '>', 'g'))) add(tag, match[1], match[2]);
-    for (const match of markup.matchAll(/<fieldset\b([^>]*)>/g)) add('fieldset', match[1]);
+    for (const match of markup.matchAll(/<fieldset\b([^>]*)>/g)) {
+      const fieldset = add('fieldset', match[1]);
+      if (fieldset.dataset.grant !== undefined) {
+        const prefix = 'g' + fieldset.dataset.grant + '_';
+        for (const field of form.fields) if (field.name?.startsWith(prefix)) field.parentElement = fieldset;
+      }
+    }
     for (const match of markup.matchAll(/<(?:div|section)\b([^>]*\bid="[^"]+"[^>]*)>/g)) add('div', match[1]);
   };
   document.markup = (owner, markup, owningForm) => {
     if (owningForm) { document.parseForm(owningForm, markup); return; }
+    for (const match of markup.matchAll(/<aside\b([^>]*)>/g)) owner.append(new Element(document, 'aside', attrs(match[1])));
     for (const match of markup.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/g)) {
       const form = new Element(document, 'form', attrs(match[1])); form.parentElement = owner;
       document.parseForm(form, match[2]);
@@ -111,7 +136,7 @@ function createEnvironment({section = 'Fixture', fetch: responder = () => ({})} 
     new Element(document, id === 'euid-lookup' ? 'form' : 'div', {id});
   document.toolbarActions = new Element(document, 'div', {class: 'actions'});
   const calls = [], assigned = [], copied = [], blobs = [], errors = [], windows = {};
-  const location = {origin: 'https://dewey.example.test', pathname: '/fixture', search: '', assign: url => assigned.push(url)};
+  const location = {origin: 'https://dewey.example.test', pathname: '/fixture', search: '', hash: '', assign: url => assigned.push(url)};
   class TestURL extends URL {
     static createObjectURL(blob) { blobs.push(blob); return 'blob:fixture'; }
     static revokeObjectURL() {}
@@ -122,7 +147,7 @@ function createEnvironment({section = 'Fixture', fetch: responder = () => ({})} 
     [Symbol.iterator]() { return this.rows[Symbol.iterator](); }
   }
   const context = {document, location, URL: TestURL, URLSearchParams, Blob, FormData, crypto: webcrypto, AbortController, DOMException,
-    navigator: {clipboard: {writeText: async text => copied.push(text)}}, history: {pushState() {}},
+    navigator: {clipboard: {writeText: async text => copied.push(text)}}, history: {pushState(state, unused, path) { location.search = new URL(path, location.origin).search; }},
     setTimeout: () => 1, clearTimeout() {}, console,
     fetch: async (url, options = {}) => {
       calls.push({url: String(url), options});

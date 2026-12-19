@@ -42,12 +42,17 @@ class Query:
     def filter(self, *clauses):
         self.clauses.extend(clauses)
         for clause in clauses:
+            if getattr(clause.left, "key", None) == "euid":
+                self.rows = [row for row in self.rows if row.euid == clause.right.value]
             values = list(clause.compile().params.values())
             for field in ("subject", "token_sha256"):
                 if field in values:
                     self.rows = [
                         r for r in self.rows if r.json_addl.get(field) == clause.right.value
                     ]
+        return self
+
+    def with_for_update(self):
         return self
 
     def order_by(self, *args):
@@ -64,7 +69,7 @@ class Backend:
     domain_code = "fixture"
 
     def __init__(self):
-        self.rows, self.events = [], []
+        self.rows, self.events, self.edges = [], [], []
         self.templates = SimpleNamespace(
             get_template=lambda *args, **kwargs: SimpleNamespace(uid=1)
         )
@@ -78,12 +83,16 @@ class Backend:
     def query(self, *args):
         return Query(self.rows)
 
-    def _template_query(self, *args, **kwargs):
-        return Query(self.rows)
+    def _template_query(self, session, *, template_code):
+        return Query([row for row in self.rows if row.template_code == template_code])
+
+    def create_lineage(self, session, *, parent, child, relationship_type):
+        self.edges.append((parent.euid, child.euid, relationship_type))
 
     def create_instance(self, session, *, template_code, name, json_addl):
         now = datetime.now(timezone.utc)
         row = SimpleNamespace(
+            template_code=template_code,
             euid="token-fixture-" + str(len(self.rows) + 1),
             uid=len(self.rows) + 1,
             name=name,
@@ -95,7 +104,10 @@ class Backend:
         return row
 
     def find_by_euid(self, session, *, template_code, euid, **kwargs):
-        return next((row for row in self.rows if row.euid == euid), None)
+        return next(
+            (row for row in self.rows if row.euid == euid and row.template_code == template_code),
+            None,
+        )
 
     def update_instance_json(self, session, row, changes):
         row.json_addl.update(changes)
@@ -142,6 +154,9 @@ def test_public_token_mint_forces_read_only_and_hashes_secret(tokens):
             name="CLI fixture", lifetime_days=30, role="READ_ONLY", recipient_only=True
         )
     row = service.backend.rows[0]
+    assert service.backend.edges == [
+        (row.euid, service.backend.rows[1].euid, "has_storage_operation")
+    ]
     assert calls == [{"grant_id": "browser-binding-fixture", "revision": 3, "lifetime_days": 30}]
     assert row.json_addl["roles"] == ["READ_ONLY"] and row.json_addl["recipient_only"] is True
     assert row.json_addl["token_sha256"] == sha256(issued["token"].encode()).hexdigest()
@@ -207,14 +222,13 @@ def test_own_only_listing_and_revocation_apply_even_to_admin(tokens):
     with principal_context(ACTOR):
         mine = service.issue_registry_token(name="Mine")
         other = service.issue_registry_token(name="Other fixture")
-        service.backend.rows[-1].json_addl.update(
-            subject="other-user-fixture", email="other@example.test"
-        )
+        other_token = next(r for r in service.backend.rows if r.euid == other["euid"])
+        other_token.json_addl.update(subject="other-user-fixture", email="other@example.test")
         assert [item["euid"] for item in service.registry_tokens(own_only=True)] == [mine["euid"]]
         assert len(service.registry_tokens()) == 2
         with pytest.raises(DeweyNotFoundError):
             service.revoke_registry_token(other["euid"], own_only=True)
-    assert service.backend.rows[-1].json_addl["status"] == "active"
+    assert other_token.json_addl["status"] == "active"
 
 
 def test_local_token_revocation_commits_before_broker_failure(tokens, monkeypatch):
@@ -272,7 +286,7 @@ def test_public_api_forces_own_only_and_rejects_roles_or_excess_lifetime():
         )
         assert (
             client.post(
-                "/api/v2/recipient/tokens", json={"name": "Fixture", "lifetime_days": 31}
+                "/api/v2/recipient/tokens", json={"name": "Fixture", "lifetime_days": 366}
             ).status_code
             == 422
         )
@@ -317,7 +331,12 @@ def test_recipient_only_middleware_blocks_management_and_auth_flow_survives_revo
     monkeypatch.setattr(identity, "verify_recipient_binding", verify)
     app = FastAPI()
     app.state.settings = SimpleNamespace(
-        registry_internal_domains=[], registry_service_principals={}, api_tokens=lambda: []
+        share_trusted_proxy_peer="127.0.0.1",
+        share_ingress_assertion="ingress-fixture",
+        share_ingress_assertion_header="X-Dewey-Tailnet-Assertion",
+        registry_internal_domains=[],
+        registry_service_principals={},
+        api_tokens=lambda: [],
     )
     app.add_middleware(RegistryPrincipalMiddleware)
 
@@ -336,7 +355,9 @@ def test_recipient_only_middleware_blocks_management_and_auth_flow_survives_revo
     def login():
         return JSONResponse({"login": "ready"})
 
-    with TestClient(app) as client:
+    with TestClient(
+        app, client=("127.0.0.1", 5000), headers={"X-Dewey-Tailnet-Assertion": "ingress-fixture"}
+    ) as client:
         assert client.get("/fetch/share-fixture/file.txt").json() == {
             "email_verified": True,
             "recipient_only": True,

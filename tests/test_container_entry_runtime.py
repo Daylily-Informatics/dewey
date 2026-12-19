@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from cli_core_yo import runtime as cli_runtime
+import uvicorn
 
 
-def test_container_entry_initializes_cli_runtime(monkeypatch, tmp_path):
+def test_container_entry_starts_foreground_without_cli_context(monkeypatch, tmp_path):
     import dewey_service.container_entry as entry
 
     config_path = tmp_path / "dewey.yaml"
@@ -22,25 +22,15 @@ def test_container_entry_initializes_cli_runtime(monkeypatch, tmp_path):
 
     observed: dict[str, object] = {}
 
-    def fake_start(**kwargs: object) -> None:
-        observed["kwargs"] = kwargs
-        observed["config_path"] = cli_runtime.get_context().config_path
+    def fake_start(app, **kwargs: object) -> None:
+        observed.update(app=app, **kwargs)
 
-    monkeypatch.setattr(entry, "_start_server", fake_start)
-    cli_runtime._reset()
-    try:
-        entry.main()
-    finally:
-        cli_runtime._reset()
-
-    assert observed["config_path"] == config_path
-    assert observed["kwargs"] == {
+    monkeypatch.setattr(uvicorn, "run", fake_start)
+    entry.main()
+    assert observed == {
+        "app": "dewey_service.app:create_app",
         "host": "0.0.0.0",
         "port": 8914,
-        "reload": False,
-        "ssl_enabled": False,
-        "cert": None,
-        "key": None,
-        "background": False,
-        "check_cognito_uris": False,
+        "factory": True,
+        "proxy_headers": False,
     }

@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from fastapi import HTTPException
+
+
+class IdentityRequestRejected(HTTPException):
+    """Keep the broker result available without changing recipient API errors."""
+
+    def __init__(self, broker_status: int):
+        self.broker_status = broker_status
+        super().__init__(401, "Recipient identity is revoked, changed or expired; sign in again")
 
 
 def close_recipient_client(settings):
@@ -20,14 +28,18 @@ def _client(settings):
     with settings._recipient_http_lock:
         if settings._recipient_http_client is None:
             settings._recipient_http_client = httpx.Client(
-                timeout=10, follow_redirects=False,
+                timeout=10,
+                follow_redirects=False,
                 verify=settings.external_broker_ca_bundle or True,
             )
         return settings._recipient_http_client
 
 
-def _request(settings, field, body):
+def registered_request(settings, field, body, *, method="POST", path=None, extra_headers=None):
+    """Send a registered Dewey request to Login without any browser credentials."""
     endpoint = str(getattr(settings, field, "") or "").strip()
+    if path and endpoint:
+        endpoint = urljoin(endpoint, path)
     parsed = urlsplit(endpoint)
     if (
         parsed.scheme != "https"
@@ -37,24 +49,33 @@ def _request(settings, field, body):
         or not settings.external_broker_service_token
         or settings.external_broker_service_id != "dewey"
     ):
-        raise HTTPException(503, "Registered Dewey recipient identity endpoint is not configured")
+        raise HTTPException(503, "Registered Dewey Login endpoint is not configured")
     try:
         client = _client(settings)
         request = client.build_request(
-            "POST", endpoint, json=body,
+            method,
+            endpoint,
+            json=body,
             headers={
                 "Authorization": "Bearer " + settings.external_broker_service_token,
-                "X-LSMC-Service-ID": "dewey",
+                "X-DAYLILY-Service-ID": "dewey",
+                **(extra_headers or {}),
             },
         )
         # These are independent service-authenticated identity checks. Never
         # carry a previous recipient's broker cookie into another request.
         request.headers.pop("cookie", None)
-        response = client.send(request)
+        return client.send(request)
     except httpx.HTTPError as exc:
-        raise HTTPException(503, "Current recipient identity is unavailable") from exc
+        raise HTTPException(503, "Login is unavailable") from exc
+
+
+def _request(settings, field, body, *, method="POST", path=None, extra_headers=None):
+    response = registered_request(
+        settings, field, body, method=method, path=path, extra_headers=extra_headers
+    )
     if response.status_code in (400, 401, 403, 404, 409, 422):
-        raise HTTPException(401, "Recipient identity is revoked, changed or expired; sign in again")
+        raise IdentityRequestRejected(response.status_code)
     if response.status_code != 200:
         raise HTTPException(503, "Current recipient identity is unavailable")
     try:
@@ -92,6 +113,32 @@ def _binding(result):
     return result
 
 
+def recipient_font_size(settings, actor, *, new_offset: int | None = None) -> int:
+    if (
+        actor.service
+        or actor.token_euid
+        or not actor.email_verified
+        or not actor.identity_grant_id
+        or actor.identity_revision < 1
+    ):
+        raise HTTPException(403, "Sign in as the recipient to manage text size")
+    result = _request(
+        settings,
+        "external_broker_identity_url",
+        None if new_offset is None else {"font_size_offset_px": new_offset},
+        method="GET" if new_offset is None else "PUT",
+        path="/api/v1/dewey/recipient/preferences",
+        extra_headers={
+            "X-DAYLILY-Recipient-Grant": actor.identity_grant_id,
+            "X-DAYLILY-Recipient-Revision": str(actor.identity_revision),
+        },
+    )
+    offset = result["preferences"]["font_size_offset_px"]
+    if type(offset) is not int:
+        raise HTTPException(502, "Login returned an invalid font size")
+    return offset
+
+
 def verify_recipient_binding(settings, *, grant_id: str, revision: int) -> dict:
     if not grant_id or not isinstance(revision, int) or revision < 1:
         raise HTTPException(401, "Verified recipient identity is required; sign in again")
@@ -103,6 +150,20 @@ def verify_recipient_binding(settings, *, grant_id: str, revision: int) -> dict:
     if result["grant_id"] != grant_id or result["revision"] != revision:
         raise HTTPException(401, "Recipient identity binding changed; sign in again")
     return result
+
+
+def verify_browser_binding(settings, *, grant_id: str, revision: int, recipient_only: bool) -> dict:
+    """Preserve recipient errors without misclassifying a live staff session."""
+    try:
+        return verify_recipient_binding(settings, grant_id=grant_id, revision=revision)
+    except HTTPException as exc:
+        if recipient_only or exc.status_code != 401:
+            raise
+        # A rejected recipient grant can't establish that a staff child ended.
+        denied = isinstance(exc, IdentityRequestRejected) and exc.broker_status == 403
+        raise HTTPException(
+            403 if denied else 503, "Login could not verify access to Dewey."
+        ) from exc
 
 
 def mint_personal_identity(settings, *, grant_id: str, revision: int, lifetime_days: int) -> dict:

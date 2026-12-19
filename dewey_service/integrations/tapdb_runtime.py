@@ -24,21 +24,19 @@ def _utcnow() -> str:
     return datetime.now(UTC).isoformat()
 
 
-TAPDB_VERSION = "11.0.9"
-MERIDIAN_VERSION = "0.4.8"
+TAPDB_VERSION = "19.0.3"
+ISSUANCE_PROFILE = {"version": 1, "mode": "canonical", "template_prefix": "DGX"}
 
 
 def ensure_tapdb_version() -> str:
-    for package, expected in (
-        ("daylily-tapdb", TAPDB_VERSION),
-        ("meridian-euid", MERIDIAN_VERSION),
-    ):
-        try:
-            installed = importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError as exc:
-            raise TapDBRuntimeError(f"{package} is required but not installed") from exc
-        if installed != expected:
-            raise TapDBRuntimeError(f"{package} must be exactly {expected}; installed {installed}")
+    try:
+        installed = importlib.metadata.version("daylily-tapdb")
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise TapDBRuntimeError("daylily-tapdb is required but not installed") from exc
+    if installed != TAPDB_VERSION:
+        raise TapDBRuntimeError(
+            f"daylily-tapdb must be exactly {TAPDB_VERSION}, installed {installed}"
+        )
     return TAPDB_VERSION
 
 
@@ -55,6 +53,25 @@ def load_runtime_config(settings) -> dict[str, object]:
         client_id=settings.tapdb_client_id,
         database_name=settings.tapdb_database_name,
     )
+    profile = cfg["issuance_profile"]
+    if cfg["domain_code"] == "M" and cfg["owner_repo_name"] == "dewey":
+        expected_path = Path(settings.tapdb_issuance_profile_path)
+        if not expected_path.is_absolute() or not expected_path.is_file():
+            raise TapDBRuntimeError(
+                "Reserved M requires the approved database.issuance_profile_path"
+            )
+        expected = json.loads(expected_path.read_text(encoding="utf-8"))
+        if (
+            profile != expected
+            or profile.get("version") != 2
+            or profile.get("site") != cfg["domain_code"]
+            or profile.get("spec_version") != "2.0.0"
+        ):
+            raise TapDBRuntimeError("Dewey requires its published Meridian 2.0.0 issuance profile")
+    elif profile["version"] == 1 and profile != ISSUANCE_PROFILE:
+        raise TapDBRuntimeError(
+            "Dewey requires its configured issuer's published Meridian issuance profile"
+        )
     for field, expected in (
         ("domain_code", settings.tapdb_domain_code),
         ("owner_repo_name", settings.tapdb_owner_repo_name),

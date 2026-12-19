@@ -157,7 +157,12 @@ def test_manifest_never_labels_unpinned_or_inconsistent_inventory_complete(
 def test_tar_inventory_rejects_unrepresentable_or_over_capacity_content(monkeypatch, case):
     inventory = exports.Inventory()
     try:
-        entry = {"path": "file.txt", "size": 0, "last_modified": None}
+        entry = {
+            "path": "file.txt",
+            "size": 0,
+            "last_modified": None,
+            "receipt": {"eligible_grants": ["reader"], "bucket": "files"},
+        }
         expected = 409
         if case == "duplicate":
             inventory.append(entry)

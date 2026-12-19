@@ -331,7 +331,7 @@ def test_browse_storage_prefix_marks_registered_and_unregistered_entries(
     _, imported = service.import_run_prefix(
         root_uri="s3://bucket-9/runs/RUN504352/2026/504352-20260404_1215/",
         platform="ultima",
-        owner_email="johnm@lsmc.com",
+        owner_email="owner@staff.example.invalid",
         finalize=False,
         idempotency_key="idem-browse-run",
     )
@@ -366,7 +366,7 @@ def test_get_artifact_graph_returns_nodes_and_edges_for_hierarchy(
     _, imported = service.import_run_prefix(
         root_uri="s3://bucket-10/runs/RUN504352/2026/504352-20260404_1215/",
         platform="ultima",
-        owner_email="johnm@lsmc.com",
+        owner_email="owner@staff.example.invalid",
         finalize=False,
         idempotency_key="idem-graph-run",
     )

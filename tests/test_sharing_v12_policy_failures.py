@@ -13,6 +13,7 @@ from dewey_service.services.share_policy import (
     selected,
 )
 from dewey_service.services.sharing import SharingServiceMixin
+from tests.support.sharing_v12_fakes import OWNER, READER, actor
 
 
 @pytest.mark.parametrize("value", ["2026-01-01", "not-a-date", 23, "2026-01-01T03:00:00"])
@@ -30,7 +31,7 @@ def test_expiry_normalizes_timezone_and_preserves_indefinite_semantics():
         datetime.now(timezone.utc) - timedelta(seconds=1),
         datetime.now(timezone.utc) + timedelta(days=366),
     ):
-        with pytest.raises(ValueError):
+        with actor(), pytest.raises(ValueError):
             service._normalize_share_expiry(deadline.isoformat())
 
 
@@ -175,5 +176,8 @@ def test_public_registered_grant_preserves_named_grants_and_inherits_deadline():
     assert [g["recipient_type"] for g in result["grants"]] == ["email", "domain", "registered"]
     assert all(g["expires_at"] == deadline for g in result["grants"])
     assert result["denied_emails"] == ["blocked@example.test"]
-    assert recipient_matches(result["grants"][-1], "verified@any.example")
+    with actor():
+        assert recipient_matches(result["grants"][-1], OWNER.email)
+    with actor(READER):
+        assert not recipient_matches(result["grants"][-1], READER.email)
     assert not recipient_matches(result["grants"][-1], "")

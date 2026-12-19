@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import typer
 from cli_core_yo import ccyo_out
 
-from dewey_service.cli._registry_v2 import (
+from dewey_service.cli._registry import (
     EXEMPT,
     REQUIRED,
     REQUIRED_MUTATING,
@@ -46,12 +46,15 @@ def lifecycle() -> None:
         "It never creates databases, migrates schemas, seeds templates or prepares principals.\n"
         "Use the reviewed migration ledger with an explicit absolute operator config: "
         "tapdb --config /absolute/operator-config.yaml --help.\n"
-        "TapDB 11.0.9 owns backup plan/create/verify/restore-plan/restore, "
-        "db schema migrate, db identity inventory/verify, db sequences advance/verify/reconcile, "
+        "TapDB 19.0.3 owns backup plan/create/verify/restore-plan/restore, "
+        "db schema apply/migrate, db identity inventory/verify, db sequences advance/verify/reconcile, "
         "and db runtime-principal bootstrap/bind.\n"
         "Application data preparation belongs in an explicitly reviewed native lifecycle, "
         "never a startup overlay. Preserve existing identities, domain/prefix bindings and "
         "allocator floors. Do not seed or overwrite historical Dewey templates.\n"
+        "For DAY, quiesce every Dewey writer. Plan and apply the native db issuance-profile "
+        "transition on the existing allocator with its current config. Bind the returned "
+        "Meridian 2.0.0 profile to the operator, registry, evaluator and OWY configurations.\n"
         "After preservation and runtime-principal binding, close old sessions and start "
         "Dewey with the exact bound runtime config."
     )
@@ -90,9 +93,34 @@ def registry_conversion(
     main(args)
 
 
+def reference_templates():
+    """Select both native TapDB binding versions and the opaque identifier template."""
+    from daylily_tapdb.templates.loader import find_tapdb_core_config_dir, load_template_configs
+    from daylily_tapdb.templates.repository import template_key
+
+    keys = {
+        ("reference", "external_identifier", "tapdb_object", "2.0"),
+        ("reference", "external_identifier", "tapdb_object", "3.0"),
+        ("reference", "external_identifier", "opaque", "1.0"),
+    }
+    templates = [
+        row
+        for row in load_template_configs(find_tapdb_core_config_dir())
+        if template_key(row) in keys
+    ]
+    if len(templates) != len(keys) or {template_key(row) for row in templates} != keys:
+        raise ValueError("The pinned TapDB package must contain the complete reference templates")
+    return templates
+
+
 def registry_templates(
     operator_config: Path = typer.Option(..., exists=True, dir_okay=False),
-    repository_pack: Path = typer.Option(..., exists=True, dir_okay=False),
+    repository_pack: Path | None = typer.Option(None, exists=True, dir_okay=False),
+    tapdb_references: bool = typer.Option(
+        False,
+        "--tapdb-references",
+        help="Select the installed canonical TapDB reference templates.",
+    ),
     receipt_pack: Path = typer.Option(
         ..., help="Absolute new .json basename for per-template native exports and receipts."
     ),
@@ -115,16 +143,20 @@ def registry_templates(
         serialize_template,
         template_key,
     )
+    from daylily_tapdb.validation.governance import normalize_validator_ref
     from sqlalchemy import tuple_
 
     from dewey_service.integrations.tapdb_runtime import load_runtime_config
     from dewey_service.settings import get_settings
 
+    if tapdb_references == (repository_pack is not None):
+        raise typer.BadParameter("Select exactly one of --repository-pack or --tapdb-references")
     envelope = Attribution(**json.loads(attribution.read_text()))
     if (
         any(
             not p.is_absolute()
             for p in (operator_config, repository_pack, receipt_pack, attribution)
+            if p is not None
         )
         or receipt_pack.exists()
         or receipt_pack.is_symlink()
@@ -134,7 +166,15 @@ def registry_templates(
         raise typer.BadParameter("Receipt pack must use a .json basename in an existing directory")
     runtime = load_runtime_config(get_settings())
     cfg = get_db_config(config_path=str(operator_config))
-    for key in ("database", "host", "port", "schema_name", "domain_code", "owner_repo_name"):
+    for key in (
+        "database",
+        "host",
+        "port",
+        "schema_name",
+        "domain_code",
+        "owner_repo_name",
+        "issuance_profile",
+    ):
         if cfg[key] != runtime[key]:
             raise typer.BadParameter("Operator and running service targets differ: " + key)
     if (
@@ -145,7 +185,10 @@ def registry_templates(
         raise typer.BadParameter(
             "Explicit separately authenticated operator credentials are required"
         )
-    _, pack, _ = read_repository_pack(repository_pack)
+    if tapdb_references:
+        pack = {"templates": reference_templates()}
+    else:
+        _, pack, _ = read_repository_pack(repository_pack)
     expected = {
         ("access", "registry_policy", "generic", "1.0"),
         ("access", "api_client", "generic", "1.0"),
@@ -161,14 +204,20 @@ def registry_templates(
         ("data", "artifact_location_revision", "generic", "1.0"),
     }
     keys = {template_key(t) for t in pack["templates"]}
-    if keys not in (expected, sharing, sharing3) or len(pack["templates"]) != len(keys):
+    revisions = {("data", "prefix_revision", "generic", "1.0")}
+    if (not tapdb_references and keys not in (expected, sharing, sharing3, revisions)) or len(
+        pack["templates"]
+    ) != len(keys):
         raise typer.BadParameter(
-            "This operation accepts only the exact registry10, sharing2 or sharing3 release pack"
+            "Select the exact registry10, sharing2, sharing3 or prefix-revision release pack"
         )
-    requested = {
-        template_key(item): serialize_template(SimpleNamespace(**item))
-        for item in pack["templates"]
-    }
+    requested = {}
+    for item in pack["templates"]:
+        # TapDB materializes the validator when seeding. Normalize only the
+        # comparison copy so the input pack and stored row stay unchanged.
+        expected_row = serialize_template(SimpleNamespace(**item))
+        expected_row["validator_ref"] = normalize_validator_ref(item.get("validator_ref"))
+        requested[template_key(item)] = expected_row
     export_paths = {
         key: receipt_pack.with_name(f"{receipt_pack.stem}.{'.'.join(key)}.json")
         for key in sorted(keys)
@@ -201,9 +250,12 @@ def registry_templates(
         attribution=envelope,
         domain_code=cfg["domain_code"],
         owner_repo_name=cfg["owner_repo_name"],
+        issuance_profile=cfg["issuance_profile"],
         schema_name=cfg["schema_name"],
         config_identity=str(operator_config),
         connection_role="operator",
+        pool_size=1,
+        max_overflow=0,
         aws_profile=cfg.get("aws_profile"),
         sslrootcert=cfg.get("sslrootcert"),
         echo_sql=False,
@@ -225,7 +277,14 @@ def registry_templates(
                     raise ValueError(
                         "A requested release template is deleted; historical definitions cannot be reactivated"
                     )
-                if requested[template_key(item)] != item:
+                definition = requested[template_key(item)]
+                # TapDB projects the authenticated core reference definitions onto
+                # the current issuer while retaining each stored declaration.
+                if tapdb_references and connection.issuance_profile.accepts_stored_core_prefix(
+                    row, definition["instance_prefix"]
+                ):
+                    definition = {**definition, "instance_prefix": row.instance_prefix}
+                if definition != item:
                     raise ValueError("An existing template conflicts with the release pack")
             result = seed_templates(
                 session,
@@ -234,6 +293,8 @@ def registry_templates(
                 core_config_dir=find_tapdb_core_config_dir(),
                 domain_code=cfg["domain_code"],
                 owner_repo_name=cfg["owner_repo_name"],
+                issuance_profile=connection.issuance_profile,
+                governance_authorization=cfg["governance_authorization"],
                 domain_registry_path=Path(cfg["domain_registry_path"]),
                 prefix_registry_path=Path(cfg["prefix_ownership_registry_path"]),
             )
@@ -260,6 +321,7 @@ def registry_templates(
                     prefix_registry_path=cfg["prefix_ownership_registry_path"],
                     actor=actor,
                     template_euid=selected[key].euid,
+                    issuance_profile=connection.issuance_profile,
                 )
                 exports.append(
                     {
@@ -352,75 +414,6 @@ def initialize_performance_settings(
     ccyo_out.print_text(json.dumps(result))
 
 
-def upgrade_sharing(
-    phase: str = typer.Option(..., help="inventory, apply, or verify; never runs at startup"),
-    inventory: Path = typer.Option(..., help="Absolute private reviewed inventory path"),
-    created_since: str = typer.Option(
-        ..., help="Fixed timezone-bearing creation cutoff; must match across all phases"
-    ),
-    actor: str = typer.Option(...),
-    attribution: Path = typer.Option(..., exists=True, dir_okay=False),
-    expected_sha256: str | None = typer.Option(None),
-    receipt: Path | None = typer.Option(None),
-) -> None:
-    import json
-    import os
-
-    from dewey_service import share_upgrade
-    from dewey_service.audit import explicit_attribution_context
-    from dewey_service.registry_access import Principal, principal_context
-    from dewey_service.service import DeweyService
-    from dewey_service.tapdb_backend import TapDBBackend
-
-    if phase not in {"inventory", "apply", "verify"} or not actor.strip():
-        raise typer.BadParameter("Explicit phase and operator identity required")
-    if (
-        not Path(os.environ.get("DEWEY_CONFIG", "")).is_absolute()
-        or not inventory.is_absolute()
-        or not attribution.is_absolute()
-    ):
-        raise typer.BadParameter("DEWEY_CONFIG, inventory and attribution paths must be absolute")
-    if phase != "inventory" and (
-        not expected_sha256 or receipt is None or not receipt.is_absolute() or receipt.exists()
-    ):
-        raise typer.BadParameter(
-            "Apply/verify require reviewed digest and a new absolute receipt path"
-        )
-    backend = TapDBBackend(app_username=actor)
-    service = DeweyService(backend)
-    with (
-        explicit_attribution_context(attribution),
-        principal_context(
-            Principal(subject=actor, roles=("ADMIN",), service=True), maintenance=True
-        ),
-    ):
-        if phase == "inventory":
-            result = share_upgrade.inventory(service, created_since=created_since)
-            share_upgrade.write_private(inventory, result)
-            summary = {
-                "phase": phase,
-                **{
-                    key: result[key]
-                    for key in (
-                        "created_since",
-                        "share_count",
-                        "ambiguous_count",
-                        "eligible_share_count",
-                        "retire_before_cutoff_count",
-                        "inventory_sha256",
-                    )
-                },
-            }
-        else:
-            reviewed = json.loads(inventory.read_text())
-            result = getattr(share_upgrade, phase)(
-                service, reviewed, expected_sha256, created_since=created_since
-            )
-            share_upgrade.write_private(receipt, result)
-            summary = result
-    ccyo_out.print_text(json.dumps(summary))
-
-
 def upgrade_sharing_v3(
     phase: str = typer.Option(
         ..., help="inventory, apply, or verify; preserving conversion, never startup"
@@ -437,8 +430,8 @@ def upgrade_sharing_v3(
     from dewey_service import share_upgrade_v3
     from dewey_service.audit import explicit_attribution_context
     from dewey_service.registry_access import Principal, principal_context
+    from dewey_service.registry_conversion import write_private
     from dewey_service.service import DeweyService
-    from dewey_service.share_upgrade import write_private
     from dewey_service.tapdb_backend import TapDBBackend
 
     if phase not in {"inventory", "apply", "verify"} or not actor.strip():
@@ -501,7 +494,6 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
         "Verify existing Dewey data and review native TapDB lifecycle ownership",
         [
             ("upgrade-sharing-v3", upgrade_sharing_v3, REQUIRED_MUTATING),
-            ("upgrade-sharing", upgrade_sharing, REQUIRED_MUTATING),
             ("initialize-performance-settings", initialize_performance_settings, REQUIRED_MUTATING),
             ("verify-templates", verify_templates, REQUIRED),
             ("lifecycle", lifecycle, EXEMPT),

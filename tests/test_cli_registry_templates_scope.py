@@ -13,10 +13,14 @@ from types import SimpleNamespace
 
 import pytest
 import typer
+from daylily_tapdb.issuance import IssuanceProfile
+from daylily_tapdb.validation.governance import DEFAULT_VALIDATOR_REF
 from sqlalchemy import JSON, Boolean, Column, Integer, String, create_engine, select
 from sqlalchemy.orm import Session, declarative_base
 
 from dewey_service.cli import db
+from dewey_service.integrations.tapdb_runtime import ISSUANCE_PROFILE
+from scripts.prepare_contract_db import fixture_issuance
 
 
 @pytest.fixture
@@ -29,6 +33,9 @@ def template_command(tmp_path, monkeypatch):
         "__tablename__": "fixture_template_rows",
         "uid": Column(Integer, primary_key=True),
         "euid": Column(String, unique=True),
+        "euid_spec_version": Column(String),
+        "euid_site": Column(String),
+        "euid_registry_revision": Column(String),
         "domain_code": Column(String),
         "issuer_app_code": Column(String),
         "is_deleted": Column(Boolean, default=False),
@@ -55,7 +62,13 @@ def template_command(tmp_path, monkeypatch):
         json.dumps(
             {
                 "version": "fixture",
-                "ownership": {"testdomain": {"DGX": {"owner_repo_name": "dewey"}}},
+                "ownership": {
+                    "Z": {"DG": {"issuer_app_code": "dewey"}},
+                    "testdomain": {
+                        "DG": {"owner_repo_name": "dewey"},
+                        "XRF": {"owner_repo_name": "daylily-tapdb"},
+                    },
+                },
             }
         )
     )
@@ -82,6 +95,8 @@ def template_command(tmp_path, monkeypatch):
         "schema_name": "fixture",
         "domain_code": "testdomain",
         "owner_repo_name": "dewey",
+        "issuance_profile": ISSUANCE_PROFILE,
+        "governance_authorization": None,
         "operator_configured": True,
         "operator_user": "fixture_operator",
         "user": "fixture_runtime",
@@ -93,8 +108,21 @@ def template_command(tmp_path, monkeypatch):
     seed_calls, outputs = [], []
 
     def stored(item, reference):
+        values = repository.serialize_template(SimpleNamespace(**item))
+        # Model the native non-null column populated by TapDB's seed loader.
+        if values["validator_ref"] is None:
+            values["validator_ref"] = DEFAULT_VALIDATOR_REF
+        profile = IssuanceProfile.from_mapping(cfg["issuance_profile"])
+        if profile.version == 2:
+            if item["category"] == "reference":
+                values["instance_prefix"] = profile.instance_prefix(item["instance_prefix"])
+            values.update(
+                euid_spec_version=profile.spec_version,
+                euid_site=profile.site,
+                euid_registry_revision=profile.registry_revision,
+            )
         return row_type(
-            **repository.serialize_template(SimpleNamespace(**item)),
+            **values,
             euid=reference,
             domain_code=cfg["domain_code"],
             issuer_app_code="dewey",
@@ -124,6 +152,7 @@ def template_command(tmp_path, monkeypatch):
         def __init__(self, **kwargs):
             assert kwargs["connection_role"] == "operator"
             assert kwargs["db_user"] == cfg["operator_user"]
+            self.issuance_profile = IssuanceProfile.from_mapping(kwargs["issuance_profile"])
             self.engine = SimpleNamespace(update_execution_options=lambda **kwargs: None)
 
         def __enter__(self):
@@ -162,7 +191,7 @@ def template_command(tmp_path, monkeypatch):
                 .one_or_none()
             )
             if existing is None:
-                session.add(stored(item, "fixture-created-reference-" + item["type"]))
+                session.add(stored(item, "fixture-created-reference-" + "-".join(key)))
                 inserted += 1
             else:
                 skipped += 1
@@ -182,11 +211,13 @@ def template_command(tmp_path, monkeypatch):
     kwargs = dict(
         operator_config=operator,
         repository_pack=pack_path,
+        tapdb_references=False,
         receipt_pack=tmp_path / "release.json",
         actor="template-scope-test",
         attribution=attribution,
     )
     yield SimpleNamespace(
+        cfg=cfg,
         engine=engine,
         row_type=row_type,
         pack=pack,
@@ -212,6 +243,7 @@ def test_release_templates_ignore_unrelated_sensitive_history_and_export_native_
                 issuer_app_code="dewey",
                 prefix_registry_path=state.registry_path,
                 actor="template-scope-test",
+                issuance_profile=IssuanceProfile.from_mapping(ISSUANCE_PROFILE),
             )
     assert not state.kwargs["receipt_pack"].with_name("unscoped.json").exists()
 
@@ -254,7 +286,38 @@ def test_release_templates_ignore_unrelated_sensitive_history_and_export_native_
     assert state.outputs[1]["summary"]["skipped"] == 3
 
 
-@pytest.mark.parametrize("change", ["definition", "deleted"])
+@pytest.mark.parametrize("references", [False, True], ids=["prefix-revision", "tapdb-references"])
+@pytest.mark.parametrize("version", [1, 2])
+def test_native_default_validator_allows_exact_repeat(template_command, references, version):
+    state = template_command
+    if version == 2:
+        fixture = fixture_issuance(Path(__file__).resolve().parents[1])
+        state.cfg.update(domain_code="Z", issuance_profile=fixture["issuance_profile"])
+    pack_path = state.kwargs["repository_pack"].with_name("prefix-revision.repository-pack.json")
+    source = (
+        db.reference_templates() if references else json.loads(pack_path.read_text())["templates"]
+    )
+    options = state.kwargs | {
+        "repository_pack": None if references else pack_path,
+        "tapdb_references": references,
+    }
+
+    db.registry_templates(**options)
+    options["receipt_pack"] = options["receipt_pack"].with_name("repeated.json")
+    db.registry_templates(**options)
+
+    assert state.seed_calls == [source, source]
+    assert state.outputs[0]["summary"]["inserted"] == len(source)
+    assert state.outputs[1]["summary"]["skipped"] == len(source)
+    assert state.outputs[1]["summary"]["inserted"] == 0
+    for item in state.outputs[1]["exports"]:
+        stored = json.loads(Path(item["export_pack"]).read_text())["templates"][0]
+        assert stored["validator_ref"] == DEFAULT_VALIDATOR_REF
+        if version == 2:
+            assert stored["instance_prefix"] == "DG"
+
+
+@pytest.mark.parametrize("change", ["definition", "validator", "deleted"])
 def test_requested_template_conflict_stops_before_seeding_or_export(template_command, change):
     state = template_command
     with Session(state.engine) as session, session.begin():
@@ -263,6 +326,8 @@ def test_requested_template_conflict_stops_before_seeding_or_export(template_com
         ).scalar_one()
         if change == "definition":
             row.name = "Conflicting persisted definition"
+        elif change == "validator":
+            row.validator_ref = "DIFFERENT_VALIDATOR@1"
         else:
             row.is_deleted = True
     with pytest.raises(ValueError, match="conflicts|deleted"):

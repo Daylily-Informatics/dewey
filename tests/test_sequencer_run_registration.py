@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from uuid import uuid4
 
 import pytest
+from daylily_tapdb.euid import HISTORICAL_SPEC_VERSION
 from fastapi import HTTPException
 
 from dewey_service.sequencer_run_contracts import (
@@ -15,6 +17,7 @@ from dewey_service.sequencer_run_contracts import (
 )
 from dewey_service.service import DeweyService
 from dewey_service.tapdb_backend import (
+    ARTIFACT_SET_TEMPLATE,
     ARTIFACT_TEMPLATE,
     OUTBOX_EVENT_TEMPLATE,
     REGISTRATION_RECEIPT_TEMPLATE,
@@ -84,6 +87,15 @@ def test_register_sequencer_run_selects_needed_files_and_records_outbox(
     )
 
     assert status_code == 201
+    expected_owners = {
+        payload["receipt_euid"],
+        payload["receipt"]["outbox_event_euid"],
+        payload["artifact_set"]["artifact_set_euid"],
+        *(row.euid for row in backend.instances[ARTIFACT_TEMPLATE]),
+    }
+    assert payload["euid_tenant_ids"].keys() == expected_owners
+    assert payload["euid_spec_versions"].keys() == expected_owners
+    assert all(tenant == backend.tenant_id for tenant in payload["euid_tenant_ids"].values())
     assert payload["artifact_set"]["artifact_set_type"] == "sequencer_run"
     assert payload["manifest_sha256"]
     manifest_paths = {row["relative_path"] for row in payload["manifest"]}
@@ -181,16 +193,29 @@ def test_register_analysis_results_links_samples_and_non_phi_event(
     backend: _InMemoryBackend,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    backend.tenant_id = str(uuid4())
+    execution_tenant = uuid4()
     owner_assertions = []
 
-    def record_owner_assertion(session, *, source, **assertion):
+    def record_owner_assertion(session, assertions):
         # The owner service is outside this unit fixture; preserve its exact contract.
         assert session is backend
-        assert source in backend.instances[ARTIFACT_TEMPLATE]
-        owner_assertions.append({"source_euid": source.euid, **assertion})
+        for source, assertion in assertions:
+            assert source in (
+                *backend.instances[ARTIFACT_TEMPLATE],
+                *backend.instances[ARTIFACT_SET_TEMPLATE],
+            )
+            assert assertion["source"] is source
+            assert assertion["owner_euid_spec_version"] == HISTORICAL_SPEC_VERSION
+            owner_assertions.append(assertion)
 
+    # Preserve the exact producer arguments at the TapDB boundary without minting EUIDs.
     monkeypatch.setattr(
-        "dewey_service.services.sequencer_runs.attach_analysis_result_owner_reference",
+        "dewey_service.services.sequencer_runs.analysis_result_owner_spec",
+        lambda **kwargs: kwargs,
+    )
+    monkeypatch.setattr(
+        "dewey_service.services.sequencer_runs.attach_analysis_result_owner_references",
         record_owner_assertion,
     )
     storage.seed_object(
@@ -199,6 +224,9 @@ def test_register_analysis_results_links_samples_and_non_phi_event(
         size=200,
         version_id="vid-1",
         content_type="text/html",
+    )
+    storage.object_bodies[("analysis-bucket", "results/A1/multiqc_report.html")] = (
+        b"<html><title>MultiQC Report</title><body>Fixture</body></html>".ljust(200)
     )
     body = AnalysisResultsRegistrationRequest(
         analysis_euid="AN-EUID-1",
@@ -209,6 +237,11 @@ def test_register_analysis_results_links_samples_and_non_phi_event(
         sample_identifiers=[{"sample_euid": "fixture-sample"}],
         metadata={
             "registration_contract": "analysis_results.v1",
+            "euid_tenant_ids": {"AN-EUID-1": str(execution_tenant), "fixture-sample": None},
+            "euid_spec_versions": {
+                "AN-EUID-1": HISTORICAL_SPEC_VERSION,
+                "fixture-sample": HISTORICAL_SPEC_VERSION,
+            },
             "artifact_manifest_rows": [
                 {
                     "relative_path": "multiqc_report.html",
@@ -253,6 +286,15 @@ def test_register_analysis_results_links_samples_and_non_phi_event(
     )
 
     assert status_code == 201
+    expected_owners = {
+        payload["receipt_euid"],
+        payload["receipt"]["outbox_event_euid"],
+        payload["artifact_set"]["artifact_set_euid"],
+        *(row.euid for row in backend.instances[ARTIFACT_TEMPLATE]),
+    }
+    assert payload["euid_tenant_ids"].keys() == expected_owners
+    assert payload["euid_spec_versions"].keys() == expected_owners
+    assert all(tenant == backend.tenant_id for tenant in payload["euid_tenant_ids"].values())
     assert payload["artifact_set"]["artifact_set_type"] == "analysis_results"
     sample_assertions = [
         assertion
@@ -260,6 +302,13 @@ def test_register_analysis_results_links_samples_and_non_phi_event(
         if assertion["relationship_type"] == "results_for_sample"
     ]
     assert len(sample_assertions) == 1
+    [report] = [
+        row
+        for row in backend.instances[ARTIFACT_TEMPLATE]
+        if row.json_addl["storage_uri"] == body.artifacts[0].storage_uri
+    ]
+    assert sample_assertions[0]["source"] is report
+    assert sample_assertions[0]["owner_tenant_id"] is None
     assert sample_assertions[0]["owner_system"] == "bloom"
     assert sample_assertions[0]["owner_object_euid"] == "fixture-sample"
     assert sample_assertions[0]["owner_object_type"] == "sample"
@@ -274,6 +323,11 @@ def test_register_analysis_results_links_samples_and_non_phi_event(
         if assertion["relationship_type"] == "produced_by_analysis_execution"
     ]
     assert len(execution_assertions) == 2
+    assert {item["source"].euid for item in execution_assertions} == {
+        payload["artifact_set"]["artifact_set_euid"],
+        report.euid,
+    }
+    assert all(item["owner_tenant_id"] == execution_tenant for item in execution_assertions)
     assert {item["owner_object_euid"] for item in execution_assertions} == {body.analysis_euid}
     event_payload = payload["outbox_event"]["payload"]
     assert event_payload == {
@@ -343,7 +397,12 @@ def test_browser_sequencer_run_registration_requires_session(client) -> None:
     assert response.status_code in {303, 401, 403}
 
 
-def test_browser_share_reference_route_is_removed(client) -> None:
+def test_browser_share_reference_route_is_removed(client, monkeypatch) -> None:
+    from tests.support.auth_flow import complete_direct
+
+    complete_direct(
+        monkeypatch, client, "operator@staff.example.invalid", "sub-1", "Fixture Operator", ["dewey-readwrite"]
+    )
     routes = [
         route
         for route in client.app.routes
@@ -381,7 +440,6 @@ def test_create_share_does_not_persist_presigned_urls() -> None:
             purpose="download",
             allowed_users=[READER.email],
             delivery_modes=["gateway"],
-            expires_at=None,
             idempotency_key="share-create",
         )
 
@@ -393,9 +451,10 @@ def test_create_share_does_not_persist_presigned_urls() -> None:
     persisted_before = [deepcopy(instance.json_addl) for instance in harness.rows]
     with actor(READER):
         issued = service.create_share_access_package(share["share_euid"])
-        assert issued["browser_path"] == f"/fetch/{share['share_euid']}"
-        assert issued["manifest_path"] == f"/fetch/{share['share_euid']}?format=manifest"
-        assert issued["archive_path"] == f"/fetch/{share['share_euid']}?format=tar"
+        pins = "policy_revision=1&activation_generation=0"
+        assert issued["browser_path"] == f"/fetch/{share['share_euid']}?{pins}"
+        assert issued["manifest_path"] == f"/fetch/{share['share_euid']}?format=manifest&{pins}"
+        assert issued["archive_path"] == f"/fetch/{share['share_euid']}?format=tar&{pins}"
         with pytest.raises(HTTPException) as removed:
             service.create_share_access_package(
                 share["share_euid"], delivery_mode="presigned_s3_manifest"

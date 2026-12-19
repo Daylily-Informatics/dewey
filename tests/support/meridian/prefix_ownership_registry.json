@@ -1,0 +1,28 @@
+{
+  "version": "1",
+  "ownership": {
+    "Z": {
+      "DE": {
+        "issuer_app_code": "dewey"
+      },
+      "DF": {
+        "issuer_app_code": "dewey"
+      },
+      "DFS": {
+        "issuer_app_code": "dewey"
+      },
+      "DG": {
+        "issuer_app_code": "dewey"
+      },
+      "DP": {
+        "issuer_app_code": "dewey"
+      },
+      "DS": {
+        "issuer_app_code": "dewey"
+      },
+      "DX": {
+        "issuer_app_code": "dewey"
+      }
+    }
+  }
+}

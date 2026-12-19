@@ -1,29 +1,16 @@
 from __future__ import annotations
 
-import asyncio
-from urllib.parse import parse_qs, urlparse
-
 
 def _login_user(monkeypatch, client, groups: list[str] | None = None) -> None:
-    monkeypatch.setattr(
-        "daylily_auth_cognito.browser.session.exchange_authorization_code_async",
-        lambda **kwargs: asyncio.sleep(0, result={"id_token": "header.payload.sig"}),
-    )
-    monkeypatch.setattr(
-        "dewey_service.auth.decode_jwt_claims_noverify",
-        lambda token: {
-            "email": "operator@lsmc.bio",
-            "sub": "sub-1",
-            "cognito:groups": groups or ["dewey-readwrite"],
-        },
-    )
-    login = client.get("/auth/login", follow_redirects=False)
-    parsed = urlparse(login.headers["location"])
-    state = parse_qs(parsed.query)["state"][0]
-    client.get(
-        "/auth/callback",
-        params={"code": "code-1", "state": state},
-        follow_redirects=False,
+    from tests.support.auth_flow import complete_direct
+
+    complete_direct(
+        monkeypatch,
+        client,
+        "operator@staff.example.invalid",
+        "sub-1",
+        "Fixture Operator",
+        groups or ["dewey-readwrite"],
     )
 
 

@@ -10,8 +10,7 @@ from cli_core_yo.registry import CommandRegistry
 
 import dewey_service.cli as cli_module
 import dewey_service.cli.config_extra as config_extra
-import dewey_service.cli.qeo as qeo_cli
-from dewey_service.cli._registry_v2 import REQUIRED, REQUIRED_MUTATING
+from dewey_service.cli._registry import REQUIRED, REQUIRED_MUTATING
 
 
 def _minimal_config_yaml(**overrides: object) -> str:
@@ -118,7 +117,9 @@ def test_dewey_info_hook_reports_settings_and_running_server(
     )
     monkeypatch.setattr(
         "cli_core_yo.runtime.get_context",
-        lambda: SimpleNamespace(xdg_paths=SimpleNamespace(state=tmp_path)),
+        lambda: SimpleNamespace(
+            settings=SimpleNamespace(xdg_paths=SimpleNamespace(state=tmp_path))
+        ),
     )
     monkeypatch.setattr(cli_module.os, "kill", lambda pid, sig: None)
     monkeypatch.setenv("AWS_PROFILE", "shell-profile")
@@ -191,7 +192,7 @@ def test_config_status_prints_runtime_settings(monkeypatch: pytest.MonkeyPatch) 
         lambda passed_settings, *, config_path: (
             [
                 {"path": "application.api_bearer_token", "value": "<redacted>"},
-                {"path": "qeo.api_token", "value": "<redacted>"},
+                {"path": "application.session_secret_key", "value": "<redacted>"},
             ]
             if passed_settings is settings and str(config_path) == "/tmp/dewey-config.yaml"
             else []
@@ -207,7 +208,7 @@ def test_config_status_prints_runtime_settings(monkeypatch: pytest.MonkeyPatch) 
     assert printed == [
         "Config path: [cyan]/tmp/dewey-config.yaml[/cyan]",
         "application.api_bearer_token=<redacted>",
-        "qeo.api_token=<redacted>",
+        "application.session_secret_key=<redacted>",
     ]
 
 
@@ -227,55 +228,6 @@ def test_config_status_exits_on_invalid_settings(monkeypatch: pytest.MonkeyPatch
 
     assert exc.value.exit_code == 1
     assert errors == ["Configuration invalid: invalid config"]
-
-
-def test_qeo_status_redacts_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    printed: list[str] = []
-    monkeypatch.setattr(qeo_cli, "clear_settings_cache", lambda: None)
-    monkeypatch.setattr(
-        qeo_cli,
-        "get_settings",
-        lambda: SimpleNamespace(
-            qeo_ingest_url="https://qeo.example.com/api/v1/ingest/dewey-events",
-            qeo_api_token="secret-token",
-            qeo_consumer_group="qeo.dewey",
-        ),
-    )
-    monkeypatch.setattr(qeo_cli.ccyo_out, "print_text", lambda message: printed.append(message))
-
-    qeo_cli._status()
-
-    assert "qeo.dispatch_configured=true" in printed
-    assert "qeo.api_token=<redacted>" in printed
-    assert all("secret-token" not in line for line in printed)
-
-
-def test_qeo_dispatch_cli_emits_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    emitted: list[dict[str, object]] = []
-
-    class FakeService:
-        def dispatch_qeo_outbox(
-            self,
-            *,
-            limit: int,
-            retry_errors: bool,
-            event_ids=None,
-            artifact_set_euids=None,
-        ):
-            assert event_ids is None
-            assert artifact_set_euids is None
-            return {
-                "attempted": 1,
-                "limit": limit,
-                "retry_errors": retry_errors,
-            }
-
-    monkeypatch.setattr(qeo_cli, "build_cli_service", lambda: FakeService())
-    monkeypatch.setattr(qeo_cli.ccyo_out, "emit_json", lambda payload: emitted.append(payload))
-
-    qeo_cli._dispatch(limit=3, retry_errors=True)
-
-    assert emitted == [{"attempted": 1, "limit": 3, "retry_errors": True}]
 
 
 def test_set_artifact_bucket_persists_and_prints(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -12,6 +12,7 @@ from dewey_service.services.share_rebind import equivalent_objects
 from dewey_service.services.share_revisions import normalize_slug
 from dewey_service.services.sharing import SharingServiceMixin
 from dewey_service.storage import StorageObject
+from tests.support.sharing_v12_fakes import OWNER, READER, actor
 
 
 def row(kind, fixture_id, **payload):
@@ -32,9 +33,11 @@ def row(kind, fixture_id, **payload):
 def test_omission_and_explicit_null_are_distinct_and_grant_bounds_hold():
     service = SharingServiceMixin()
     service.share_max_lifetime_days = 365
-    finite = service._normalize_share_expiry()
-    assert 29.99 < (expiry(finite) - datetime.now(timezone.utc)).total_seconds() / 86400 < 30.01
-    assert service._normalize_share_expiry(None) is None
+    with actor():
+        finite = service._normalize_share_expiry()
+        assert 13.99 < (expiry(finite) - datetime.now(timezone.utc)).total_seconds() / 86400 < 14.01
+        with pytest.raises(ValueError, match="No expiry requires"):
+            service._normalize_share_expiry(None)
     policy = normalized_policy(
         {"grants": [{"recipient_type": "email", "recipient": "recipient@example.test"}]},
         share_expiry=None,
@@ -65,7 +68,10 @@ def test_registration_open_is_authenticated_and_never_a_domain_tenant_grant():
     )
     grant = policy["grants"][0]
     assert grant["recipient_type"] == "registered"
-    assert recipient_matches(grant, "person@outside.example")
+    with actor():
+        assert recipient_matches(grant, OWNER.email)
+    with actor(READER):
+        assert not recipient_matches(grant, READER.email)
     assert not recipient_matches(grant, "")
     for audience in ("public", "anonymous", "private"):
         with pytest.raises(ValueError, match="anonymous"):

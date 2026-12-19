@@ -18,12 +18,12 @@ def test_default_group_role_map_and_role_normalization() -> None:
         "dewey-admin": "ADMIN",
         "dewey-readwrite": "READ_WRITE",
         "dewey-readonly": "READ_ONLY",
-        "lsmc:global-admin": "ADMIN",
-        "lsmc:internal-user": "READ_WRITE",
-        "lsmc:dewey:admin": "ADMIN",
-        "lsmc:dewey:readwrite": "READ_WRITE",
-        "lsmc:dewey:readonly": "READ_ONLY",
-        "lsmc:external-share-user": "READ_ONLY",
+        "daylily:global-admin": "ADMIN",
+        "daylily:internal-user": "READ_WRITE",
+        "daylily:dewey:admin": "ADMIN",
+        "daylily:dewey:readwrite": "READ_WRITE",
+        "daylily:dewey:readonly": "READ_ONLY",
+        "daylily:external-share-user": "READ_ONLY",
     }
 
     assert roles_from_groups(
@@ -31,7 +31,7 @@ def test_default_group_role_map_and_role_normalization() -> None:
         DEFAULT_COGNITO_GROUP_ROLE_MAP,
     ) == ("ADMIN", "READ_WRITE", "READ_ONLY")
 
-    assert roles_from_groups(["lsmc:external-share-user"], DEFAULT_COGNITO_GROUP_ROLE_MAP) == (
+    assert roles_from_groups(["daylily:external-share-user"], DEFAULT_COGNITO_GROUP_ROLE_MAP) == (
         "READ_ONLY",
     )
 

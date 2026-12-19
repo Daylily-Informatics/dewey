@@ -110,18 +110,125 @@ def _contents(
     )
 
 
-def _access(
+def _register_revision(
+    manifest: Path = typer.Option(..., exists=True, dir_okay=False),
+    idempotency_key: str = typer.Option(...),
+):
+    """Register a prefix revision using a complete request JSON document."""
+    _emit(
+        lambda: _request(
+            "POST", "/api/v1/prefix-revisions", data=_data(manifest), key=idempotency_key
+        )
+    )
+
+
+def _revision(euid: str = typer.Argument(...)):
+    """Read the owner receipt for a single prefix revision."""
+    _emit(lambda: _request("GET", f"/api/v1/prefix-revisions/{quote(euid, safe='')}"))
+
+
+def _revision_access(euid: str = typer.Argument(...), relative_key: str = typer.Option(...)):
+    """Issue access to the selected manifest version."""
+    _emit(
+        lambda: _request(
+            "POST",
+            f"/api/v1/prefix-revisions/{quote(euid, safe='')}/access",
+            params={"relative_key": relative_key},
+        )
+    )
+
+
+def _revision_retention(
     euid: str = typer.Argument(...),
-    relative_key: str = typer.Option(""),
-    ttl_seconds: int | None = typer.Option(None, min=1, max=3600),
+    manifest: Path = typer.Option(..., exists=True, dir_okay=False),
+    idempotency_key: str = typer.Option(...),
+):
+    """Request protection of every exact version on the frozen manifest."""
+    _emit(
+        lambda: _request(
+            "POST",
+            f"/api/v1/prefix-revisions/{quote(euid, safe='')}/retention",
+            data=_data(manifest),
+            key=idempotency_key,
+        )
+    )
+
+
+def _versions(euid: str = typer.Argument(...)):
+    _emit(lambda: _request("GET", f"/api/v1/records/{quote(euid, safe='')}/versions"))
+
+
+def _retention(
+    euid: str = typer.Argument(...),
+    manifest: Path = typer.Option(..., exists=True, dir_okay=False),
+    idempotency_key: str = typer.Option(...),
 ):
     _emit(
         lambda: _request(
             "POST",
-            f"/api/v1/records/{quote(euid, safe='')}/access",
-            data={"relative_key": relative_key, "ttl_seconds": ttl_seconds},
+            f"/api/v1/records/{quote(euid, safe='')}/retention",
+            data=_data(manifest),
+            key=idempotency_key,
         )
     )
+
+
+def _access(
+    euid: str = typer.Argument(...),
+    relative_key: str = typer.Option(""),
+    read_mode: str | None = typer.Option(
+        None, help="S3 file read policy (follow, warn or locked)."
+    ),
+    ttl_seconds: int | None = typer.Option(None, min=1, max=3600),
+):
+    def deliver():
+        root = f"/api/v1/records/{quote(euid, safe='')}"
+        if read_mode is None:
+            return _request(
+                "POST",
+                root + "/access",
+                data={"relative_key": relative_key, "ttl_seconds": ttl_seconds},
+            )
+        if relative_key:
+            raise ValueError("A working file reference requires one registered S3 file")
+        view = _request("POST", root + "/read-references", data={"read_mode": read_mode})
+        ref = quote(view["read_reference_euid"], safe="")
+        return _request(
+            "POST", f"/api/v1/read-references/{ref}/access", params={"ttl_seconds": ttl_seconds}
+        )
+
+    _emit(deliver)
+
+
+def _multiqc_candidates(
+    page: int = typer.Option(1, min=1), limit: int = typer.Option(100, min=1, max=1000)
+):
+    _emit(
+        lambda: _request(
+            "GET", "/api/v1/registry/multiqc-candidates", params={"page": page, "limit": limit}
+        )
+    )
+
+
+def _multiqc_bundle(
+    euid: str = typer.Argument(...),
+    apply: bool = typer.Option(False, "--apply"),
+    repair_shares: bool = typer.Option(False, "--repair-shares"),
+):
+    def run():
+        path = f"/api/v1/records/{quote(euid, safe='')}/multiqc-bundle"
+        plan = _request("GET", path)
+        if not apply:
+            return plan
+        if plan.get("blocked_reason"):
+            raise typer.BadParameter(plan["blocked_reason"])
+        return _request(
+            "POST",
+            path,
+            data={"expected_bundle_digest": plan["bundle_digest"], "repair_shares": repair_shares},
+        )
+
+    _emit(run)
 
 
 def _register(
@@ -162,19 +269,6 @@ def _permissions(
             "PATCH", f"/api/v1/records/{quote(euid, safe='')}/permissions", data=_data(policy)
         )
     )
-
-
-def _archive(
-    euid: str = typer.Argument(...),
-    confirm: bool = typer.Option(
-        False, help="Archive registration and revoke its shares; retain S3 bytes."
-    ),
-):
-    if not confirm:
-        raise typer.BadParameter(
-            "Supply --confirm to archive this registration; S3 bytes are retained"
-        )
-    _emit(lambda: _request("POST", f"/api/v1/records/{quote(euid, safe='')}/archive", data={}))
 
 
 def _share(
@@ -490,15 +584,6 @@ def _member_add(
     )
 
 
-def _member_remove(euid: str = typer.Argument(...), member_euid: str = typer.Argument(...)):
-    _emit(
-        lambda: _request(
-            "DELETE",
-            f"/api/v1/records/{quote(euid, safe='')}/members/{quote(member_euid, safe='')}",
-        )
-    )
-
-
 def _buckets(
     continuation_token: str | None = typer.Option(None),
     locations_page: int = typer.Option(1, min=1),
@@ -588,7 +673,7 @@ def _upload(
             result = _request("POST", path + "/complete", data={})
         except Exception:
             ccyo_out.error(
-                f"Upload did not complete. Inspect or abort operation {operation['operation_euid']}."
+                f"Upload did not complete. Inspect operation {operation['operation_euid']}."
             )
             raise
         if register:
@@ -607,38 +692,22 @@ def _operation(euid: str = typer.Argument(...)):
     _emit(lambda: _request("GET", f"/api/v1/storage/operations/{quote(euid, safe='')}"))
 
 
-def _abort(euid: str = typer.Argument(...)):
-    _emit(
-        lambda: _request("POST", f"/api/v1/storage/uploads/{quote(euid, safe='')}/abort", data={})
-    )
-
-
-def _delete_preview(uri: str = typer.Argument(...), kind: str = typer.Option(...)):
+def _analysis_registration(euid: str = typer.Argument(...)):
     _emit(
         lambda: _request(
-            "POST", "/api/v1/storage/deletions/preview", data={"uri": uri, "kind": kind}
+            "GET", f"/api/v1/records/{quote(euid, safe='')}/analysis-result-registration"
         )
     )
 
 
-def _delete_execute(
-    euid: str = typer.Argument(...),
-    manifest_sha256: str = typer.Option(...),
-    confirmation: str = typer.Option(..., help="DELETE confirms the exact reviewed targets."),
-):
-    _emit(
-        lambda: _request(
-            "POST",
-            f"/api/v1/storage/deletions/{quote(euid, safe='')}/execute",
-            data={"manifest_sha256": manifest_sha256, "confirmation": confirmation},
-        )
-    )
+def _registration_receipt(euid: str = typer.Argument(...)):
+    _emit(lambda: _request("GET", f"/api/v1/analysis-results/registrations/{quote(euid, safe='')}"))
 
 
 def register(registry, spec):
     from dewey_service.cli.share_fetch import fetch, manifest
 
-    read = CommandPolicy(runtime_guard="exempt", supports_json=True)
+    read = CommandPolicy(mutates_state=False, runtime_guard="exempt", supports_json=True)
     write = CommandPolicy(runtime_guard="exempt", supports_json=True, mutates_state=True)
     for group in ("artifacts", "sets", "shares", "storage"):
         registry.add_group(group)
@@ -646,21 +715,34 @@ def register(registry, spec):
         ("get", _get, "Resolve an EUID without storing a URL.", read),
         ("contents", _contents, "Browse a Prefix or inspect Set membership by EUID.", read),
         ("access", _access, "Request authorized delivery using only an EUID.", write),
+        ("versions", _versions, "Show visible registered S3 file versions.", read),
+        ("retention", _retention, "Apply AWS retention to an explicit version selection.", write),
         ("preview", _preview, "View an HTML report through an explicit managed share.", write),
         ("register", _register, "Register an explicit object, prefix, or set manifest.", write),
         ("search", _search, "Search the authorized registry before pagination.", read),
         ("update", _edit, "Update name, description, or arbitrary JSON metadata.", write),
         ("permissions", _permissions, "Manage metadata, download, and delegation policies.", write),
         ("owner", _owner, "Transfer ownership to an explicit email; owner or admin only.", write),
-        ("archive", _archive, "Archive a registration while retaining storage bytes.", write),
         ("share", _share, "Create a stable authenticated Dewey share link.", write),
     ]
     for group in ("artifacts", "sets"):
         for name, command, help_text, policy in common:
             registry.add_command(group, name, command, help_text=help_text, policy=policy)
     for group, commands in {
-        "sets": [("add-member", _member_add, write), ("remove-member", _member_remove, write)],
-        "artifacts": [("location-rebind", _rebind, write)],
+        "sets": [
+            ("add-member", _member_add, write),
+            ("analysis-registration", _analysis_registration, read),
+            ("registration-receipt", _registration_receipt, read),
+        ],
+        "artifacts": [
+            ("register-revision", _register_revision, write),
+            ("revision", _revision, read),
+            ("revision-access", _revision_access, write),
+            ("revision-retention", _revision_retention, write),
+            ("location-rebind", _rebind, write),
+            ("multiqc-candidates", _multiqc_candidates, read),
+            ("multiqc-bundle", _multiqc_bundle, write),
+        ],
         "shares": [
             ("list", _share_list, read),
             ("get", _share_get, read),
@@ -686,9 +768,6 @@ def register(registry, spec):
             ("object", _object, read),
             ("upload", _upload, write),
             ("operation", _operation, read),
-            ("abort-upload", _abort, write),
-            ("delete-preview", _delete_preview, write),
-            ("delete-execute", _delete_execute, write),
         ],
     }.items():
         for name, command, policy in commands:

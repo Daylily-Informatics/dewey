@@ -9,14 +9,28 @@ from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Requ
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from dewey_service.analysis_result_registration import analysis_result_registration
+from dewey_service.file_versions import (
+    FileEvidence,
+    ProtectSelection,
+    ReadMode,
+    Retention,
+    attach_file_versions,
+    protect_files,
+)
 from dewey_service.registry_access import principal
 from dewey_service.services.base import DeweyConflictError, DeweyNotFoundError
+from dewey_service.services.catalog_provenance import CONTROLLER_REPLACEMENT_RELATIONSHIP
+from dewey_service.services.fsx_access import FSxRequirement
 
 
 class Registration(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["object", "prefix", "set"]
     uri: str | None = None
+    namespace: str | None = None
+    registration_evidence: FileEvidence | None = None
+    retention: Retention | None = None
     name: str | None = None
     description: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -24,6 +38,12 @@ class Registration(BaseModel):
     producer_system: str | None = None
     artifact_type: str | None = None
     version_id: str | None = None
+
+
+class MultiQCBundleRepair(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_bundle_digest: str = Field(min_length=64, max_length=64)
+    repair_shares: bool = False
 
 
 class RegistryDefaultsUpdate(BaseModel):
@@ -44,6 +64,18 @@ class MetadataUpdate(BaseModel):
     name: str | None = None
     description: str | None = None
     metadata: dict[str, Any] | None = None
+    metadata_updates: dict[str, Any] | None = None
+    add_tags: list[str] | None = None
+
+
+class FSxAccessUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    requirement: FSxRequirement | None
+
+
+class SequencingInputEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    evidence_uri: str
 
 
 class AccessRequest(BaseModel):
@@ -54,6 +86,7 @@ class AccessRequest(BaseModel):
 
 class RecipientGrantRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    max_accesses: int | None = Field(default=None, ge=1, strict=True)
     recipient_type: Literal["email", "domain"]
     recipient: str
     include_subdomains: bool = False
@@ -78,6 +111,7 @@ class ShareRequest(BaseModel):
     denied_emails: list[str] = Field(default_factory=list)
     delivery_modes: list[Literal["gateway"]] = Field(default_factory=lambda: ["gateway"])
     content_mode: Literal["download", "www"] = "download"
+    read_mode: ReadMode | None = None
     report_entrypoint: str | None = None
     report_bundle_root: str = ""
 
@@ -134,8 +168,11 @@ class DeleteExecution(BaseModel):
 def attach_registry_api(app, *, templates):
     service = app.state.service
     router = APIRouter(prefix="/api/v1", tags=["EUID registry"], dependencies=[Depends(principal)])
+    from dewey_service.prefix_revisions import attach_prefix_revisions
     from dewey_service.report_preview import attach_report_preview
 
+    attach_prefix_revisions(router, service)
+    attach_file_versions(router, service)
     attach_report_preview(app, router, service)
     from dewey_service.share_gateway import attach_share_gateway
 
@@ -150,7 +187,9 @@ def attach_registry_api(app, *, templates):
     @app.middleware("http")
     async def private_registry_responses(request, call_next):
         response = await call_next(request)
-        if request.method in {"GET", "HEAD"} and request.url.path.startswith(
+        if request.method == "GET" and request.url.path == "/obs_documentation":
+            response.headers["Cache-Control"] = "private, no-store"
+        elif request.method in {"GET", "HEAD"} and request.url.path.startswith(
             "/__dewey_preview/assets/"
         ):
             # The authorized report handler owns mandatory revalidation for
@@ -251,11 +290,61 @@ def attach_registry_api(app, *, templates):
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
     @router.post("/records", status_code=201)
-    def register(data: Registration, idempotency_key: str = Header(alias="Idempotency-Key")):
-        code, result = service.register_registry(
-            data.model_dump(exclude_none=True), idempotency_key=idempotency_key
+    def register(
+        request: Request,
+        data: Registration,
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+        projection: Literal["full", "receipt"] = "full",
+    ):
+        actor = principal()
+        token_request = (
+            {"method": request.method, "route": request.scope["route"].path}
+            if actor.token_euid
+            else None
         )
-        return JSONResponse(result, status_code=code)
+        if data.retention and not (
+            (data.kind == "object" and (data.uri or "").startswith("s3://") and data.version_id)
+            or (data.kind == "set" and data.member_euids)
+        ):
+            raise ValueError(
+                "Registration retention requires exact S3 versions or an explicit file set"
+            )
+        code, result = service.register_registry(
+            data.model_dump(exclude_none=True, exclude={"retention"}),
+            idempotency_key=idempotency_key,
+            token_request=token_request,
+            receipt_only=projection == "receipt",
+        )
+        if data.retention:
+            members = data.member_euids if data.kind == "set" else [result["euid"]]
+            selection = ProtectSelection(file_euids=members, **data.retention.model_dump())
+            protection = protect_files(
+                service, result["euid"], selection, "register:" + idempotency_key
+            )
+            result = {**result, "retention": protection}
+        response = JSONResponse(result, status_code=code)
+        if token_request is not None:
+            # The service returned only after the mutation/receipt and request
+            # audit committed together. Never publish this marker before commit.
+            request.state.registry_token_audit = (
+                actor.token_euid,
+                token_request["method"],
+                token_request["route"],
+                code,
+            )
+        return response
+
+    @router.get("/registry/multiqc-candidates")
+    def multiqc_candidates(page: int = Query(1, ge=1), limit: int = Query(100, ge=1, le=1000)):
+        return service.multiqc_registration_candidates(page=page, limit=limit)
+
+    @router.get("/records/{euid}/multiqc-bundle")
+    def multiqc_bundle_plan(euid: str):
+        return service.inspect_multiqc_registration(euid)
+
+    @router.post("/records/{euid}/multiqc-bundle")
+    def multiqc_bundle_repair(euid: str, data: MultiQCBundleRepair):
+        return service.repair_multiqc_registration(euid, **data.model_dump())
 
     @router.get("/records/{euid}")
     def resolve(euid: str, projection: str = "full"):
@@ -264,6 +353,18 @@ def attach_registry_api(app, *, templates):
     @router.get("/records/{euid}/metadata")
     def record_metadata(euid: str):
         return service.registry_section(euid, "metadata")
+
+    @router.get("/records/{euid}/analysis-result-registration")
+    def result_registration(euid: str):
+        """Frozen execution evidence. Only the producing service may read failed or canceled results."""
+        return analysis_result_registration(service, euid, producer=principal())
+
+    @router.get("/analysis-results/registrations/{receipt_euid}")
+    def registration_receipt(receipt_euid: str):
+        """Read one original registration under current set and member metadata rights."""
+        from dewey_service.analysis_snapshot import registration_by_receipt
+
+        return registration_by_receipt(service, receipt_euid)
 
     @router.get("/records/{euid}/activity")
     def record_activity(
@@ -276,8 +377,54 @@ def attach_registry_api(app, *, templates):
         return service.registry_section(euid, "members", page=page, limit=limit)
 
     @router.patch("/records/{euid}")
-    def edit(euid: str, data: MetadataUpdate):
-        return service.update_registry(euid, data.model_dump(exclude_unset=True))
+    def edit(euid: str, data: MetadataUpdate, projection: Literal["full", "receipt"] = "full"):
+        return service.update_registry(
+            euid, data.model_dump(exclude_unset=True), receipt_only=projection == "receipt"
+        )
+
+    @router.patch("/records/{euid}/fsx-access")
+    def edit_fsx_access(euid: str, data: FSxAccessUpdate):
+        return service.update_fsx_access(euid, data.requirement)
+
+    @router.put("/records/{euid}/sequencing-inputs/{input_euid}")
+    def record_sequencing_input(euid: str, input_euid: str, data: SequencingInputEvidence):
+        return service.record_sequencing_input(euid, input_euid, data.evidence_uri)
+
+    @router.get("/records/{euid}/sequencing-inputs")
+    def sequencing_inputs(
+        euid: str, page: int = Query(1, ge=1), limit: int = Query(25, ge=1, le=100)
+    ):
+        return service.catalog_provenance(euid, inputs=True, page=page, limit=limit)
+
+    @router.get("/records/{euid}/analysis-controllers")
+    def analysis_controllers(
+        euid: str, page: int = Query(1, ge=1), limit: int = Query(25, ge=1, le=100)
+    ):
+        return service.catalog_provenance(euid, inputs=False, page=page, limit=limit)
+
+    @router.put("/records/{euid}/replacements/{replacement_euid}")
+    def record_replacement(euid: str, replacement_euid: str, data: SequencingInputEvidence):
+        return service.record_controller_replacement(euid, replacement_euid, data.evidence_uri)
+
+    @router.get("/records/{euid}/replacements")
+    def replacements(euid: str, page: int = Query(1, ge=1), limit: int = Query(25, ge=1, le=100)):
+        return service.catalog_provenance(
+            euid,
+            inputs=False,
+            relationship_type=CONTROLLER_REPLACEMENT_RELATIONSHIP,
+            page=page,
+            limit=limit,
+        )
+
+    @router.get("/records/{euid}/predecessors")
+    def predecessors(euid: str, page: int = Query(1, ge=1), limit: int = Query(25, ge=1, le=100)):
+        return service.catalog_provenance(
+            euid,
+            inputs=True,
+            relationship_type=CONTROLLER_REPLACEMENT_RELATIONSHIP,
+            page=page,
+            limit=limit,
+        )
 
     @router.post("/records/{euid}/location-rebind")
     def location_rebind(euid: str, data: LocationRebindRequest):
@@ -332,6 +479,11 @@ def attach_registry_api(app, *, templates):
     @router.post("/records/{euid}/access")
     def access(euid: str, data: AccessRequest = Body(default=AccessRequest())):
         return service.registry_download(euid=euid, **data.model_dump())
+
+    @router.get("/records/{euid}/shares")
+    def record_shares(euid: str, limit: int = Query(20, ge=1, le=2000)):
+        """Current authorized shares that select this registered file."""
+        return {"items": service.list_shares(target_euid=euid, limit=limit)}
 
     @router.post("/records/{euid}/shares", status_code=201)
     def share(
@@ -576,9 +728,12 @@ def attach_registry_api(app, *, templates):
         }
 
     @router.get("/registry/admin/access/{kind}")
-    def access_inventory(kind: Literal["users", "tokens", "shares", "usage"],
-                         page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
-                         euid: str | None = None):
+    def access_inventory(
+        kind: Literal["users", "tokens", "shares", "usage"],
+        page: int = Query(1, ge=1),
+        page_size: int = Query(50, ge=1, le=100),
+        euid: str | None = None,
+    ):
         return service.access_administration(kind, page=page, page_size=page_size, euid=euid)
 
     @router.get("/registry/share-expiry-policy")

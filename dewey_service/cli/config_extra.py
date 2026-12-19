@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -19,8 +20,9 @@ if TYPE_CHECKING:
 
 import typer
 from cli_core_yo import ccyo_out
+from cli_core_yo.runtime import get_context
 
-from dewey_service.cli._registry_v2 import REQUIRED, REQUIRED_MUTATING
+from dewey_service.cli._registry import REQUIRED, REQUIRED_MUTATING
 from dewey_service.labcore_owner_config import (
     load_labcore_owner_config,
     redacted_effective_config,
@@ -134,7 +136,7 @@ def _prepare_sharing_v12(
             raise ValueError()
         origin = urlsplit(current_share["application_origin"])
         callback_authority = _endpoint_authority(
-            current_broker["callback_url"], "/auth/lsmc/callback"
+            current_broker["callback_url"], "/auth/daylily/callback"
         )
         if (
             origin.scheme != "https"
@@ -286,10 +288,11 @@ def _prepare_registry_release(
     payload = yaml.safe_load(source.read_text())
     payload["registry"] = {
         **payload.get("registry", {}),
-        "internal_domains": ["lsmc.com"],
-        "service_principals": identities,
+        "internal_domains": settings.registry_internal_domains,
         "default_share_lifetime_days": None,
     }
+    payload["registry"].pop("service_principals", None)
+    payload["registry_service_principals"] = identities
     payload["share"] = {**payload.get("share", {}), "default_signed_ttl_seconds": 900}
     content = yaml.safe_dump(payload, sort_keys=False).encode()
     with os.fdopen(
@@ -310,10 +313,83 @@ def _prepare_registry_release(
     )
 
 
+def _prepare_pool_rule_evaluator(
+    destination: Path = typer.Option(
+        ..., help="New absolute path for the scoped service configuration."
+    ),
+    token_file: Path = typer.Option(
+        ..., help="Absolute private evaluator token file on the calling service host."
+    ),
+    tenant_id: str = typer.Option(...),
+    approval_euid: str = typer.Option(...),
+    approval_revision: str = typer.Option(...),
+) -> None:
+    """Provision a dedicated evaluator without adding a general API or registry credential."""
+    from secrets import token_urlsafe
+
+    from dewey_service.pool_rule_evaluator import (
+        TOKEN_PREFIX,
+        EvaluatorGrant,
+        evaluator_grants,
+    )
+
+    json_mode = get_context().json_mode
+    if not destination.is_absolute() or not token_file.is_absolute() or destination == token_file:
+        raise typer.BadParameter("Two distinct absolute output paths are required")
+    if destination.exists() or destination.is_symlink() or token_file.is_symlink():
+        raise typer.BadParameter("The destination must be new and neither path may be a symlink")
+    original = yaml.safe_load(Path(get_config_file_path()).read_text())
+    registered = evaluator_grants(original.get("pool_rule_evaluator_grant"))
+    if token_file.exists():
+        mode = token_file.stat()
+        if not stat.S_ISREG(mode.st_mode) or stat.S_IMODE(mode.st_mode) & 0o077:
+            raise typer.BadParameter("The existing token must be a private regular file")
+        token = token_file.read_text().strip()
+        if not re.fullmatch(TOKEN_PREFIX + r"[A-Za-z0-9_-]{43}", token):
+            raise typer.BadParameter("The existing credential is not a pool-rule token")
+    else:
+        token = TOKEN_PREFIX + token_urlsafe(32)
+    grant = EvaluatorGrant(
+        tenant_id=tenant_id,
+        approval_euid=approval_euid,
+        approval_revision=approval_revision,
+        token_sha256=hashlib.sha256(token.encode()).hexdigest(),
+    )
+    for existing in registered:
+        if existing.token_sha256 == grant.token_sha256 and existing != grant:
+            raise typer.BadParameter("The credential is already issued for another file or tenant")
+    if grant not in registered:
+        registered.append(grant)
+    original["pool_rule_evaluator_grant"] = [item.model_dump(mode="json") for item in registered]
+    content = yaml.safe_dump(original, sort_keys=False).encode()
+    if not token_file.exists():
+        with os.fdopen(
+            os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
+        ) as output:
+            output.write(token + "\n")
+    with os.fdopen(
+        os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+    ) as output:
+        output.write(content)
+    if json_mode:
+        ccyo_out.emit_json(
+            {**grant.binding(), "upload_namespace": grant.namespace, "general_api_grant": False}
+        )
+    else:
+        ccyo_out.success("Prepared pool-rule evaluator configuration.")
+
+
 def register(registry: CommandRegistry, spec: CliSpec) -> None:
     """Register Dewey-specific config subcommands."""
     if hasattr(spec, "config"):
         install_config_validator(spec)
+    registry.add_command(
+        "config",
+        "prepare-pool-rule-evaluator",
+        _prepare_pool_rule_evaluator,
+        help_text="Prepare a tenant-bound evaluator with pinned approval read and managed evidence upload.",
+        policy=replace(REQUIRED_MUTATING, supports_json=True),
+    )
     registry.add_command(
         "config",
         "status",

@@ -144,6 +144,8 @@ def _download_file(*, base, token, item, destination: Path, state_dir: Path, res
                 "A download receipt already exists; use --resume to validate and continue it"
             )
         previous = json.loads(receipt_path.read_text())
+        if previous.get("admission"):
+            claim["admission"] = previous["admission"]
         if any(
             previous.get(k) != claim[k]
             for k in ("url", "destination", "size", "etag", "version_id")
@@ -158,7 +160,12 @@ def _download_file(*, base, token, item, destination: Path, state_dir: Path, res
                 or _hash_file(destination).hexdigest() != previous.get("sha256")
             ):
                 raise ValueError("Completed local file no longer matches its receipt")
-            return {"status": "already_complete", "bytes_received": 0, "path": str(destination)}
+            return {
+                "status": "already_complete",
+                "bytes_received": 0,
+                "path": str(destination),
+                **{key: previous[key] for key in ("read_mode", "change_status") if key in previous},
+            }
     else:
         if destination.exists() or partial.exists():
             raise ValueError("Existing output has no matching Dewey receipt and cannot be adopted")
@@ -176,6 +183,8 @@ def _download_file(*, base, token, item, destination: Path, state_dir: Path, res
     }
     if offset and offset < expected:
         headers["Range"] = f"bytes={offset}-"
+        if claim.get("admission"):
+            headers["X-Dewey-Resume"] = claim["admission"]
     method = "HEAD" if offset == expected and partial.exists() else "GET"
     received = 0
     with requests.request(
@@ -186,6 +195,18 @@ def _download_file(*, base, token, item, destination: Path, state_dir: Path, res
             raise RuntimeError(
                 f"Dewey fetch returned HTTP {response.status_code}; partial data and receipt retained"
             )
+        decision = {
+            field: response.headers[header]
+            for field, header in (
+                ("read_mode", "X-Dewey-Read-Mode"),
+                ("change_status", "X-Dewey-Change-Status"),
+            )
+            if header in response.headers
+        }
+        claim.update(decision)
+        if response.headers.get("X-Dewey-Resume"):
+            claim["admission"] = response.headers["X-Dewey-Resume"]
+            _write_state(receipt_path, claim)
         if response.headers.get("ETag") != etag:
             raise RuntimeError("Dewey returned a different object validator; partial data retained")
         if "Range" in headers:
@@ -219,7 +240,7 @@ def _download_file(*, base, token, item, destination: Path, state_dir: Path, res
     os.link(partial, destination)
     partial.unlink()
     _write_state(receipt_path, {**claim, "status": "complete", "sha256": digest.hexdigest()})
-    return {"status": "complete", "bytes_received": received, "path": str(destination)}
+    return {"status": "complete", "bytes_received": received, "path": str(destination), **decision}
 
 
 def fetch(
@@ -243,6 +264,7 @@ def fetch(
             raise ValueError("Download state directory must not be a symbolic link")
         state_dir.mkdir(mode=0o700, exist_ok=True)
         files = received = skipped = 0
+        outcomes = {}
         if recursive:
             for page in _pages(identifier, relative_path):
                 for item in page["items"]:
@@ -262,6 +284,11 @@ def fetch(
                         state_dir=state_dir,
                         resume=resume,
                     )
+                    if "change_status" in result:
+                        outcome = result["change_status"]
+                        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+                        if outcome != "unchanged":
+                            typer.echo(f"{destination} · {outcome} since registration", err=True)
                     files += 1
                     received += result["bytes_received"]
                     skipped += result["status"] == "already_complete"
@@ -302,6 +329,11 @@ def fetch(
             "already_complete": skipped,
             "bytes_received": received,
             "enumeration_complete": True,
+            **(
+                {"change_status_counts": outcomes}
+                if recursive
+                else {key: result[key] for key in ("read_mode", "change_status") if key in result}
+            ),
         }
 
     _emit(run)

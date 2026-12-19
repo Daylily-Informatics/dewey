@@ -299,7 +299,11 @@ def test_recipient_account_renders_verified_email_without_password_collection(ro
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
     assert "Signed in as recipient@example.test." in response.text
-    assert 'name="lifetime_days"' in response.text and 'max="30"' in response.text
+    assert (
+        'name="lifetime_days"' in response.text
+        and 'max="365"' in response.text
+        and 'value="30"' in response.text
+    )
     assert 'type="password"' not in response.text and 'name="password"' not in response.text
     assert response.headers["cache-control"] == "no-store"
     assert routing.service.calls == []

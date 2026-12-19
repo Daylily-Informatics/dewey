@@ -17,12 +17,12 @@ DEFAULT_COGNITO_GROUP_ROLE_MAP: dict[str, str] = {
     "dewey-admin": Role.ADMIN.value,
     "dewey-readwrite": Role.READ_WRITE.value,
     "dewey-readonly": Role.READ_ONLY.value,
-    "lsmc:global-admin": Role.ADMIN.value,
-    "lsmc:internal-user": Role.READ_WRITE.value,
-    "lsmc:dewey:admin": Role.ADMIN.value,
-    "lsmc:dewey:readwrite": Role.READ_WRITE.value,
-    "lsmc:dewey:readonly": Role.READ_ONLY.value,
-    "lsmc:external-share-user": Role.READ_ONLY.value,
+    "daylily:global-admin": Role.ADMIN.value,
+    "daylily:internal-user": Role.READ_WRITE.value,
+    "daylily:dewey:admin": Role.ADMIN.value,
+    "daylily:dewey:readwrite": Role.READ_WRITE.value,
+    "daylily:dewey:readonly": Role.READ_ONLY.value,
+    "daylily:external-share-user": Role.READ_ONLY.value,
 }
 
 
@@ -71,7 +71,7 @@ def normalize_group_list(groups: Any) -> list[str]:
 def roles_from_groups(groups: Any, group_role_map: dict[str, str] | None = None) -> tuple[str, ...]:
     mapping = {
         **(group_role_map or DEFAULT_COGNITO_GROUP_ROLE_MAP),
-        "lsmc:external-share-user": "READ_ONLY",
+        "daylily:external-share-user": "READ_ONLY",
     }
     roles: list[str] = []
     seen: set[str] = set()

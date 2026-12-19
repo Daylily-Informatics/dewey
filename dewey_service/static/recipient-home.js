@@ -31,6 +31,12 @@
         const name = document.createElement("td");
         if (item.status === "active") {
           const link = document.createElement("a"); link.href = item.web_path; link.textContent = item.name; name.append(link);
+          if (item.read_mode) {
+            const details = document.createElement("a");
+            details.href = "/fetch/" + encodeURIComponent(item.euid) + "?format=details";
+            details.textContent = item.read_mode === "warn" ? "Compare with registration" : "File versions";
+            name.append(document.createElement("br"), item.read_mode + " · ", details);
+          }
         } else { name.textContent = item.name; name.title = "Ask the share owner to renew access."; }
         row.append(name, dateCell(item.shared_at), dateCell(item.expires_at, true));
         const status = document.createElement("td"); status.textContent = item.status === "active" ? "Active" : "Expired"; row.append(status);

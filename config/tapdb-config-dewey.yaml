@@ -6,6 +6,27 @@ meta:
   domain_code: Z
   domain_registry_path: /absolute/path/to/domain_code_registry.json
   prefix_ownership_registry_path: /absolute/path/to/prefix_ownership_registry.json
+  # Local Z only. Supply the two fixture registries from tests/support/meridian.
+  governance_authorization:
+    deployment_environment: test
+  issuance_profile:
+    version: 2
+    mode: canonical
+    spec_version: 2.0.0
+    site: Z
+    registry_revision: dewey-fixture-1
+    role_prefixes:
+      generic: DG
+      template: DX
+      lineage: DE
+      instances:
+        data/artifact/generic:
+          property: storage_kind
+          values:
+            object: DF
+            prefix: DP
+        data/artifact_set: DFS
+        access/share: DS
 target:
   domain_code: Z
   engine_type: local
@@ -17,8 +38,7 @@ target:
   password: ''
   database: dewey
   schema_name: tapdb_dewey
-  audit_log_euid_prefix: DGX
-  support_email: support@lsmc.bio
+  support_email: operator@services.example.invalid
   cognito_user_pool_id: ''
 safety:
   safety_tier: local

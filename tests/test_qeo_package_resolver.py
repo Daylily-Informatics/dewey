@@ -72,6 +72,9 @@ def test_register_replay_resolve_uses_lineage_and_no_writes(service, backend, mo
     )
     status, result = service.register_qeo_package(request, idempotency_key=key)
     assert status == 201
+    owners = {result["artifact_set_euid"], *(item.artifact_euid for item in request.files)}
+    assert set(result["euid_spec_versions"]) == owners
+    assert result["euid_tenant_ids"] == {key: None for key in owners}
     assert len(
         [edge for edge in backend.lineages if edge.relationship_type == "artifact_set_member"]
     ) == len(request.files)

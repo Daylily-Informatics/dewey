@@ -2,32 +2,18 @@
 
 from __future__ import annotations
 
-import base64
-import json
 import secrets
+from dataclasses import asdict, replace
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
-import httpx
-from daylily_auth_cognito.browser import session as browser_session
-from daylily_auth_cognito.browser.oauth import build_authorization_url
-from daylily_auth_cognito.browser.session import (
-    CognitoWebAuthError,
-    CognitoWebSessionConfig,
-    SessionPrincipal,
-    clear_session_principal,
-    complete_cognito_callback,
-    load_session_principal,
-    start_cognito_login,
-    store_session_principal,
-    validate_web_auth_contract,
-)
-from daylily_auth_cognito.browser.session import (
-    configure_session_middleware as _configure_session_middleware,
-)
+from daylily_auth_cognito.errors import AccessDenied, InvalidCredentials, Unavailable
+from daylily_auth_cognito.runtime import VerifiedLogin
+from daylily_auth_cognito.sessions import SessionProfile, Subject
 from fastapi import Depends, HTTPException, Request, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.concurrency import run_in_threadpool
 
 from dewey_service.ai_agent_access import (
     AgentTokenError,
@@ -35,34 +21,33 @@ from dewey_service.ai_agent_access import (
     validate_ai_agent_request,
 )
 from dewey_service.audit import set_current_authenticated_user_email
+from dewey_service.browser_identity import (
+    BrokerAttempt,
+    SessionPrincipal,
+    WebSessionConfig,
+    clear_session_principal,
+    direct_login,
+    finish_broker_attempt,
+    issue_browser_session,
+    load_broker_attempt,
+    load_session_principal,
+    save_broker_attempt,
+)
 from dewey_service.rbac import Role, normalize_session_profile, profile_has_role
 from dewey_service.settings import Settings
+from dewey_service.staff_session import StaffSession, StaffSessionEnded, require_staff_session
+from dewey_service.ui_errors import access_error_response
 
-configure_session_middleware = _configure_session_middleware
-
-_EXTERNAL_BROKER_STATE_KEY = "dewey_external_broker_state"
-_EXTERNAL_BROKER_NEXT_KEY = "dewey_external_broker_next"
-_EXTERNAL_BROKER_RECIPIENT_KEY = "dewey_external_broker_recipient"
+_AUTH_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
 
-class AuthError(RuntimeError):
-    """Raised when authentication flow fails."""
+class LoginError(ValueError):
+    """Safe UI disposition for a failed sign-in."""
 
-
-def decode_jwt_claims_noverify(token: str) -> dict[str, Any]:
-    if not token or "." not in token:
-        return {}
-    try:
-        parts = token.split(".")
-        if len(parts) < 2:
-            return {}
-        payload = parts[1]
-        payload += "=" * ((4 - len(payload) % 4) % 4)
-        decoded = base64.urlsafe_b64decode(payload.encode("utf-8")).decode("utf-8")
-        parsed = json.loads(decoded)
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
+    def __init__(self, reason: str, message: str, *, status_code: int, redirect_to_error=False):
+        super().__init__(message)
+        self.reason = reason
+        self.status_code = status_code
 
 
 def generate_state() -> str:
@@ -79,93 +64,15 @@ def _bare_host(value: str) -> str:
     return cleaned
 
 
-def _origin(value: str) -> str:
-    parsed = urlsplit(str(value or "").strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("cognito_redirect_uri must be an absolute http(s) URL")
-    return f"{parsed.scheme}://{parsed.netloc}"
-
-
 def _require_allowed_cognito_email_domain(settings: Settings, email: str) -> None:
     valid, message = settings.validate_cognito_email_domain(email)
     if not valid:
-        raise CognitoWebAuthError(
+        raise LoginError(
             "not_authorized",
             message or "This account is not provisioned for Dewey access.",
             status_code=status.HTTP_403_FORBIDDEN,
             redirect_to_error=True,
         )
-
-
-def build_cognito_web_session_config(
-    *,
-    settings: Settings,
-    server_instance_id: str | None = None,
-) -> CognitoWebSessionConfig:
-    config = CognitoWebSessionConfig(
-        domain=_bare_host(settings.cognito_domain),
-        client_id=settings.cognito_app_client_id,
-        redirect_uri=settings.cognito_redirect_uri,
-        logout_uri=settings.cognito_logout_url,
-        session_secret_key=settings.session_secret_key,
-        session_cookie_name="__Host-dewey_session"
-        if _origin(settings.cognito_redirect_uri).startswith("https://")
-        else "dewey_session",
-        public_base_url=_origin(settings.cognito_redirect_uri),
-        client_secret=settings.cognito_app_client_secret or None,
-        allow_insecure_http=_origin(settings.cognito_redirect_uri).startswith("http://"),
-        server_instance_id=server_instance_id or secrets.token_urlsafe(16),
-    )
-    validate_web_auth_contract(config, config.public_base_url)
-    return config
-
-
-def build_web_session_config(
-    *,
-    settings: Settings,
-    server_instance_id: str | None = None,
-) -> CognitoWebSessionConfig:
-    if settings.auth_mode != "external_broker":
-        return build_cognito_web_session_config(
-            settings=settings,
-            server_instance_id=server_instance_id,
-        )
-
-    public_base_url = _origin(settings.external_broker_callback_url)
-    return CognitoWebSessionConfig(
-        domain=_url_hostname(
-            settings.external_broker_login_url,
-            field_name="external_broker_login_url",
-        ),
-        client_id=settings.external_broker_service_id,
-        redirect_uri=settings.external_broker_callback_url,
-        logout_uri=public_base_url,
-        session_secret_key=settings.session_secret_key,
-        session_cookie_name="__Host-dewey_session"
-        if public_base_url.startswith("https://")
-        else "dewey_session",
-        public_base_url=public_base_url,
-        allow_insecure_http=public_base_url.startswith("http://"),
-        server_instance_id=server_instance_id or secrets.token_urlsafe(16),
-        auth_mode="external_broker",
-    )
-
-
-def _url_hostname(value: str, *, field_name: str) -> str:
-    parsed = urlsplit(str(value or "").strip())
-    if not parsed.scheme or not parsed.netloc or not parsed.hostname:
-        raise RuntimeError(f"{field_name} must be an absolute URL with host")
-    return parsed.hostname
-
-
-def build_cognito_login_url(*, settings: Settings, state: str) -> str:
-    domain = _bare_host(settings.cognito_domain)
-    return build_authorization_url(
-        domain=domain,
-        client_id=settings.cognito_app_client_id,
-        redirect_uri=settings.cognito_redirect_uri,
-        state=state,
-    )
 
 
 def build_cognito_logout_url(*, settings: Settings, state: str | None = None) -> str:
@@ -184,20 +91,6 @@ def build_cognito_logout_url(*, settings: Settings, state: str | None = None) ->
     return f"https://{domain}/logout?{params}"
 
 
-async def exchange_code(*, settings: Settings, code: str) -> dict[str, Any]:
-    domain = _bare_host(settings.cognito_domain)
-    try:
-        return await browser_session.exchange_authorization_code_async(
-            domain=domain,
-            client_id=settings.cognito_app_client_id,
-            code=code,
-            redirect_uri=settings.cognito_redirect_uri,
-            client_secret=settings.cognito_app_client_secret or None,
-        )
-    except RuntimeError as exc:
-        raise AuthError(str(exc)) from exc
-
-
 def build_browser_login_href(*, next_path: str | None = None) -> str:
     href = "/auth/login"
     cleaned = str(next_path or "").strip()
@@ -208,22 +101,27 @@ def build_browser_login_href(*, next_path: str | None = None) -> str:
 
 def start_browser_login(
     request: Request,
-    config: CognitoWebSessionConfig,
+    config: WebSessionConfig,
     next_path: str | None = None,
 ):
     settings: Settings = request.app.state.settings
     if settings.auth_mode == "external_broker":
         return start_external_broker_login(request, settings=settings, next_path=next_path)
-    return start_cognito_login(request, config, next_path)
+    pending = direct_login(
+        request, lambda evidence: resolve_operator_principal(evidence, request)
+    ).start(return_path=_safe_next_path(next_path or "/ui"))
+    request.session["direct_binding"] = pending.binding
+    return RedirectResponse(pending.url, status_code=303, headers={"Cache-Control": "no-store"})
 
 
 def _safe_next_path(value: str | None) -> str:
     cleaned = str(value or "").strip()
-    return (
-        cleaned
-        if cleaned.startswith("/") and not cleaned.startswith("//") and "\\" not in cleaned
-        else "/ui"
-    )
+    if not cleaned.startswith("/") or cleaned.startswith("//") or not cleaned.isprintable():
+        return "/ui"
+    path = unquote(urlsplit(cleaned).path)
+    if path.startswith("//") or "\\" in path or not path.isprintable():
+        return "/ui"
+    return cleaned
 
 
 def start_external_broker_login(
@@ -234,12 +132,15 @@ def start_external_broker_login(
 ) -> RedirectResponse:
     state = secrets.token_urlsafe(32)
     target = _safe_next_path(next_path or "/ui")
-    request.session[_EXTERNAL_BROKER_STATE_KEY] = state
-    request.session[_EXTERNAL_BROKER_NEXT_KEY] = target
     recipient = urlsplit(target).path.startswith(
         ("/fetch/", "/shares/", "/api/v2/recipient/", "/recipient/")
     )
-    request.session[_EXTERNAL_BROKER_RECIPIENT_KEY] = recipient
+    if getattr(request.state, "public_recipient", False):
+        if not recipient:
+            target = "/"
+        recipient = True
+    if not recipient and "pending_staff_logout" in request.session:
+        return RedirectResponse("/auth/logout", status_code=303)
     login_url = (
         settings.external_broker_share_login_url
         if recipient
@@ -255,70 +156,71 @@ def start_external_broker_login(
             "state": state,
         }
     )
-    return RedirectResponse(
+    response = RedirectResponse(
         url=f"{login_url.rstrip('/')}?{query}",
         status_code=status.HTTP_303_SEE_OTHER,
+        headers=_AUTH_HEADERS,
     )
+    save_broker_attempt(
+        request,
+        response,
+        settings,
+        BrokerAttempt(state=state, destination=target, recipient=recipient),
+    )
+    return response
 
 
 async def complete_browser_login(
     request: Request,
-    config: CognitoWebSessionConfig,
+    config: WebSessionConfig,
     *,
     code: str | None,
     state: str | None,
 ) -> RedirectResponse:
+    if request.app.state.settings.auth_mode != "cognito":
+        raise HTTPException(403, "Direct Cognito sign-in is disabled")
     previous_user = load_session_principal(request)
+    if not state or "direct_binding" not in request.session:
+        return RedirectResponse("/auth/error?reason=invalid_state", status_code=303)
     try:
-        response = await complete_cognito_callback(
+        flow = direct_login(request, lambda evidence: resolve_operator_principal(evidence, request))
+        result = await run_in_threadpool(
+            flow.finish,
+            state=state or "",
+            code=code or "",
+            binding=request.session.pop("direct_binding", ""),
+        )
+        response = RedirectResponse(
+            result.return_path, status_code=303, headers={"Referrer-Policy": "no-referrer"}
+        )
+        issue_browser_session(
             request,
-            config,
-            code,
-            state,
-            resolve_operator_principal,
+            response,
+            SessionPrincipal(**result.context["principal"]),
+            previous_user=previous_user,
+            valid_until=result.valid_until,
         )
-    except CognitoWebAuthError as exc:
-        clear_ui_session(request)
-        return RedirectResponse(
-            url=f"/auth/error?reason={exc.reason}",
-            status_code=status.HTTP_303_SEE_OTHER,
-        )
-
-    if load_session_principal(request) is not None:
-        from dewey_service.preview_sessions import establish_session_binding
-
-        establish_session_binding(request, config, previous_user=previous_user)
-    return response
+        return response
+    except (LoginError, InvalidCredentials, AccessDenied) as exc:
+        reason = exc.reason if isinstance(exc, LoginError) else "auth_error"
+        return RedirectResponse(f"/auth/error?reason={reason}", status_code=303)
+    except Unavailable as exc:
+        raise HTTPException(503, "Login provider unavailable") from exc
 
 
 async def exchange_external_broker_handoff(*, settings: Settings, code: str) -> dict[str, Any]:
-    ca_bundle = str(settings.external_broker_ca_bundle or "").strip()
-    verify: bool | str = ca_bundle if ca_bundle else True
-    async with httpx.AsyncClient(timeout=10.0, verify=verify) as client:
-        response = await client.post(
-            settings.external_broker_handoff_exchange_url,
-            json={"code": code},
-            headers={
-                "Authorization": f"Bearer {settings.external_broker_service_token}",
-                "X-LSMC-Service-ID": settings.external_broker_service_id,
-            },
-        )
-    if response.status_code >= 400:
-        raise CognitoWebAuthError(
-            "auth_error",
-            f"External broker handoff exchange failed with status {response.status_code}",
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            redirect_to_error=True,
-        )
-    payload = response.json()
-    if not isinstance(payload, dict):
-        raise CognitoWebAuthError(
-            "auth_error",
-            "External broker handoff response must be an object",
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            redirect_to_error=True,
-        )
-    return payload
+    from dewey_service.recipient_identity import registered_request
+    from dewey_service.staff_session import login_response
+
+    response = await run_in_threadpool(
+        registered_request, settings, "external_broker_handoff_exchange_url", {"code": code}
+    )
+    if response.status_code == 400:
+        raise LoginError("auth_error", "Invalid handoff", status_code=400)
+    try:
+        return login_response(response)
+    except StaffSessionEnded as exc:
+        raise LoginError("session_expired", "Staff session ended", status_code=401) from exc
 
 
 def _service_entitlement_roles(user: dict[str, Any], *, service_id: str) -> list[str]:
@@ -341,22 +243,45 @@ def _service_entitlement_roles(user: dict[str, Any], *, service_id: str) -> list
             elif normalized in {"read_only", "readonly", "read", "viewer", "auditor"}:
                 out.append("dewey-readonly")
             elif normalized == "external_share":
-                out.append("lsmc:external-share-user")
+                out.append("daylily:external-share-user")
     return out
 
 
-def resolve_external_broker_principal(user: dict[str, Any], request: Request) -> SessionPrincipal:
+def project_broker_identity(user: dict[str, Any], request: Request) -> SessionPrincipal:
+    """Project verified Login claims. Only a browser handoff can bind a session."""
     settings: Settings = request.app.state.settings
     email = str(user.get("email") or "").strip().lower()
     subject = str(user.get("canonical_user_id") or "").strip()
     name = str(user.get("display_name") or user.get("name") or "").strip() or None
     if not email or not subject:
-        raise CognitoWebAuthError(
+        raise LoginError(
             "auth_error",
             "External broker handoff missing required user identity",
             status_code=status.HTTP_401_UNAUTHORIZED,
             redirect_to_error=True,
         )
+    from uuid import UUID
+
+    recipient_only = (
+        isinstance(user.get("recipient_identity"), dict)
+        and user["recipient_identity"].get("recipient_only") is True
+    )
+    # Recipient sessions never inherit staff tenant access from a simultaneous login.
+    tenants = [] if recipient_only else user.get("tenant_ids")
+    if user.get("email_verified") is not True or user.get("verification_state") != "verified":
+        raise LoginError("not_authorized", "Login must verify the canonical email", status_code=401)
+    if not isinstance(tenants, list):
+        raise LoginError("auth_error", "Login tenant memberships must be a list", status_code=401)
+    try:
+        for tenant in tenants:
+            if not isinstance(tenant, str) or str(UUID(tenant)) != tenant or UUID(tenant).int == 0:
+                raise ValueError("Invalid membership")
+        if not recipient_only:
+            for field in ("tenant_id", "primary_tenant_id"):
+                if user.get(field) is not None and user[field] not in tenants:
+                    raise ValueError("Selected tenant is absent from Login memberships")
+    except ValueError as exc:
+        raise LoginError("auth_error", "Invalid Login tenant membership", status_code=401) from exc
     groups = [str(item).strip() for item in user.get("groups") or [] if str(item).strip()]
     groups.extend(_service_entitlement_roles(user, service_id=settings.external_broker_service_id))
     binding = user.get("recipient_identity")
@@ -374,17 +299,16 @@ def resolve_external_broker_principal(user: dict[str, Any], request: Request) ->
             ):
                 raise HTTPException(401, "Recipient identity does not match the handoff")
         except HTTPException as exc:
-            raise CognitoWebAuthError(
+            raise LoginError(
                 "not_authorized",
                 "Verified recipient identity is required",
                 status_code=401,
                 redirect_to_error=True,
             ) from exc
         if binding["recipient_only"]:
-            groups = ["lsmc:external-share-user", "dewey-readonly"]
-    # This callback consumes a verified broker handoff, not user-supplied claims.
+            groups = ["daylily:external-share-user", "dewey-readonly"]
     # Invited external share recipients are deliberately outside internal domains.
-    if "lsmc:external-share-user" not in groups:
+    if "daylily:external-share-user" not in groups:
         _require_allowed_cognito_email_domain(settings, email)
     else:
         groups.append("dewey-readonly")
@@ -395,7 +319,7 @@ def resolve_external_broker_principal(user: dict[str, Any], request: Request) ->
         group_role_map=settings.cognito_group_role_map,
     )
     if not profile["roles"]:
-        raise CognitoWebAuthError(
+        raise LoginError(
             "not_authorized",
             "External broker user has no Dewey roles",
             status_code=status.HTTP_403_FORBIDDEN,
@@ -410,109 +334,162 @@ def resolve_external_broker_principal(user: dict[str, Any], request: Request) ->
         auth_mode="external_broker",
         # The broker record can contain many providers, service entitlements and
         # audit fields. Cookie sessions retain only the canonical binding used
-        # below, plus one current recipient proof; the broker owns the full user.
+        # below, its service child and a recipient proof when sharing is enabled.
         app_context={
             "canonical_user": {"canonical_user_id": subject},
+            "tenant_ids": list(dict.fromkeys(tenants)),
             "recipient_identity": binding,
-            "recipient_only": binding["recipient_only"] if binding is not None else False,
+            "recipient_only": binding is not None and binding["recipient_only"],
         },
     )
 
 
+def resolve_external_broker_principal(
+    user: dict[str, Any], request: Request, *, staff_session=None
+) -> SessionPrincipal:
+    """Require the Dewey child exclusively on the browser staff path."""
+    identity = project_broker_identity(user, request)
+    if identity.app_context["recipient_only"]:
+        if staff_session is not None:
+            raise LoginError(
+                "not_authorized", "A recipient cannot join a staff session", status_code=403
+            )
+    else:
+        try:
+            staff_session = StaffSession.for_subject(staff_session, identity.user_sub).model_dump()
+        except StaffSessionEnded as exc:
+            raise LoginError(
+                "not_authorized", "A current Dewey staff session is required", status_code=403
+            ) from exc
+    return replace(identity, app_context={**identity.app_context, "staff_session": staff_session})
+
+
 async def complete_external_broker_login(
     request: Request,
-    config: CognitoWebSessionConfig,
+    config: WebSessionConfig,
     *,
     code: str | None,
     state: str | None,
-) -> RedirectResponse:
-    previous_user = load_session_principal(request)
-    if not code:
-        return RedirectResponse(
-            url="/auth/error?reason=missing_code",
-            status_code=status.HTTP_303_SEE_OTHER,
-        )
-    expected_state = str(request.session.get(_EXTERNAL_BROKER_STATE_KEY) or "")
-    if not expected_state or state != expected_state:
-        clear_ui_session(request)
+) -> Response:
+    settings: Settings = request.app.state.settings
+    if settings.auth_mode != "external_broker":
+        raise HTTPException(403, "External broker sign-in is disabled")
+    attempt = load_broker_attempt(request, settings, state)
+    if attempt is None:
         return RedirectResponse(
             url="/auth/error?reason=invalid_state",
             status_code=status.HTTP_303_SEE_OTHER,
+            headers=_AUTH_HEADERS,
         )
-
-    settings: Settings = request.app.state.settings
+    previous_user = load_session_principal(request)
     try:
+        if not code or len(request.query_params.getlist("code")) > 1:
+            raise LoginError("missing_code", "Expected one handoff code", status_code=401)
+        if (
+            not attempt.recipient
+            and (
+                getattr(request.state, "public_recipient", False)
+                or "pending_staff_logout" in request.session
+            )
+        ) or (
+            previous_user is not None
+            and bool(previous_user.app_context.get("recipient_only")) != attempt.recipient
+        ):
+            raise LoginError("not_authorized", "Sign-in intent has changed", status_code=403)
         payload = await exchange_external_broker_handoff(settings=settings, code=code)
         user = payload.get("user")
         if not isinstance(user, dict):
-            raise CognitoWebAuthError(
+            raise LoginError(
                 "auth_error",
                 "External broker handoff response omitted user",
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 redirect_to_error=True,
             )
         binding = payload.get("recipient_identity")
-        if request.session.get(_EXTERNAL_BROKER_RECIPIENT_KEY) and not isinstance(binding, dict):
-            raise CognitoWebAuthError(
+        if (
+            payload.get("access_purpose") is not None
+            or payload.get("buyer_identity") is not None
+            or attempt.recipient
+            != (isinstance(binding, dict) and binding.get("recipient_only") is True)
+        ):
+            raise LoginError(
                 "not_authorized",
-                "Recipient handoff omitted verified identity",
+                "Handoff does not match the requested sign-in",
                 status_code=401,
                 redirect_to_error=True,
             )
-        if binding is not None:
-            user = {**user, "recipient_identity": binding}
-        principal = resolve_external_broker_principal(user, request)
-        store_session_principal(request, config, principal)
-        from dewey_service.preview_sessions import establish_session_binding
+        principal = resolve_external_broker_principal(
+            {**user, "recipient_identity": binding},
+            request,
+            staff_session=payload.get("staff_session"),
+        )
+        if previous_user is not None and previous_user.user_sub != principal.user_sub:
+            raise LoginError(
+                "not_authorized", "Sign out before switching accounts", status_code=403
+            )
+        response = RedirectResponse(attempt.destination, status_code=303, headers=_AUTH_HEADERS)
+        child = principal.app_context["staff_session"]
+        await run_in_threadpool(
+            issue_browser_session,
+            request,
+            response,
+            principal,
+            previous_user=None,
+            valid_until=child["expires_at"] if child else None,
+        )
+        # A failed handoff or an unissuable cookie must not revoke a working preview.
+        if previous_user is not None:
+            from dewey_service.preview_sessions import revoke_session_binding
 
-        establish_session_binding(request, config, previous_user=previous_user)
-    except CognitoWebAuthError as exc:
-        clear_ui_session(request)
-        return RedirectResponse(
+            await run_in_threadpool(revoke_session_binding, request, user=previous_user)
+    except LoginError as exc:
+        response = RedirectResponse(
             url=f"/auth/error?reason={exc.reason}",
             status_code=status.HTTP_303_SEE_OTHER,
+            headers=_AUTH_HEADERS,
         )
+    except HTTPException as exc:
+        response = access_error_response(
+            request, exc.detail, status_code=exc.status_code, headers=_AUTH_HEADERS
+        )
+    if attempt.recipient and (
+        response.status_code >= 400
+        or response.headers.get("location", "").startswith("/auth/error?")
+    ):
+        await run_in_threadpool(
+            request.app.state.service.record_share_signin_failure, attempt.destination
+        )
+    finish_broker_attempt(response, settings, attempt)
+    return response
 
-    request.session.pop(_EXTERNAL_BROKER_STATE_KEY, None)
-    request.session.pop(_EXTERNAL_BROKER_RECIPIENT_KEY, None)
-    redirect_to = _safe_next_path(
-        str(request.session.pop(_EXTERNAL_BROKER_NEXT_KEY, "/ui") or "/ui")
-    )
-    return RedirectResponse(url=redirect_to, status_code=status.HTTP_303_SEE_OTHER)
 
-
-def clear_ui_session(request: Request) -> None:
+def clear_browser_identity(request: Request) -> None:
+    """Retire the local preview and principal without canceling a pending sign-in."""
     from dewey_service.preview_sessions import revoke_session_binding
 
     revoke_session_binding(request)
     clear_session_principal(request)
-    config = getattr(getattr(request.app, "state", None), "web_session_config", None)
-    if config is not None:
-        request.session.pop(config.state_session_key, None)
-        request.session.pop(config.next_path_session_key, None)
-    request.session.pop(_EXTERNAL_BROKER_STATE_KEY, None)
-    request.session.pop(_EXTERNAL_BROKER_NEXT_KEY, None)
-    request.session.pop(_EXTERNAL_BROKER_RECIPIENT_KEY, None)
 
 
-def resolve_operator_principal(
-    tokens: dict[str, Any],
-    request: Request,
-) -> SessionPrincipal:
-    id_token = str(tokens.get("id_token") or "").strip()
-    claims = decode_jwt_claims_noverify(id_token)
+def clear_ui_session(request: Request) -> None:
+    clear_browser_identity(request)
+    request.session.pop("direct_binding", None)
+
+
+def resolve_operator_principal(evidence: VerifiedLogin, request: Request) -> SessionProfile:
+    claims = evidence.identity.claims
     email = str(claims.get("email") or claims.get("preferred_username") or "").strip().lower()
     sub = str(claims.get("sub") or "").strip()
     name = str(claims.get("name") or claims.get("given_name") or "").strip() or None
     if not email or not sub:
-        raise CognitoWebAuthError(
+        raise LoginError(
             "auth_error",
             "Cognito response missing required claims",
             status_code=401,
         )
 
     groups = claims.get("cognito:groups") or []
-    if not isinstance(groups, list):
+    if not isinstance(groups, (tuple, list)):
         groups = []
 
     settings: Settings = request.app.state.settings
@@ -520,17 +497,26 @@ def resolve_operator_principal(
     profile = normalize_session_profile(
         email=email,
         sub=sub,
-        groups=groups,
+        groups=list(groups),
         group_role_map=settings.cognito_group_role_map,
     )
-    return SessionPrincipal(
+    if not profile["roles"]:
+        raise AccessDenied("An assigned Dewey role is required")
+    person = SessionPrincipal(
         user_sub=profile["sub"],
         email=profile["email"],
         name=name,
         roles=list(profile["roles"]),
         cognito_groups=list(profile["groups"]),
         auth_mode="cognito",
-        app_context={},
+        app_context={
+            "verified_email": claims.get("email_verified") is True and claims.get("email") == email
+        },
+    )
+    return SessionProfile(
+        subject=Subject(evidence.identity.issuer, evidence.identity.subject),
+        context={"principal": asdict(person)},
+        valid_until=evidence.identity.expires_at,
     )
 
 
@@ -550,6 +536,10 @@ def require_api_auth(settings: Settings):
             )
         token = str(credentials.credentials or "").strip()
         registry_actor = getattr(request.state, "registry_principal", None)
+        if getattr(registry_actor, "owy_scope", None) is not None:
+            # RegistryPrincipalMiddleware admits these credentials only on their exact routes.
+            set_current_authenticated_user_email(None)
+            return token
         if token not in settings.api_tokens() and not (
             registry_actor and token.startswith("dewey_user_")
         ):
@@ -598,15 +588,27 @@ def _load_ui_profile(request: Request) -> dict[str, Any] | None:
         if principal.auth_mode == "external_broker":
             canonical = principal.app_context.get("canonical_user", {}).get("canonical_user_id")
             if not canonical or canonical != principal.user_sub:
-                raise HTTPException(
-                    401, "Dewey session requires a canonical broker identity; sign in again"
+                raise StaffSessionEnded()
+            # Handlers may also require this profile after registry admission. A successful
+            # lookup is scoped to this exact signed principal and this request only.
+            if (
+                principal.app_context.get("recipient_only") is not True
+                and getattr(request.state, "verified_dewey_staff", None) is not principal
+            ):
+                require_staff_session(
+                    settings, principal.app_context.get("staff_session"), subject=canonical
                 )
+                request.state.verified_dewey_staff = principal
         profile = normalize_session_profile(
             email=principal.email,
             sub=principal.user_sub,
             groups=principal.cognito_groups,
             group_role_map=settings.cognito_group_role_map,
         )
+        if principal.auth_mode == "external_broker":
+            profile["tenant_ids"] = principal.app_context["tenant_ids"]
+        if principal.auth_mode == "cognito":
+            profile["email_verified"] = principal.app_context.get("verified_email") is True
         binding = principal.app_context.get("recipient_identity")
         if isinstance(binding, dict):
             profile.update(

@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -27,14 +28,11 @@ from cli_core_yo.server import (
     latest_log,
     list_logs,
     new_log_path,
-    read_pid,
-    stop_pid,
     tail_follow,
-    write_pid,
 )
 from typer.models import OptionInfo
 
-from dewey_service.cli._registry_v2 import (
+from dewey_service.cli._registry import (
     REQUIRED_JSON,
     REQUIRED_LONG_RUNNING,
     REQUIRED_MUTATING,
@@ -56,10 +54,45 @@ DEFAULT_BIND_HOST = "127.0.0.1"
 NCBI_API_KEY_FILE = Path("~/.config/ncbi/key.txt").expanduser()
 
 
+def read_pid(path: Path) -> int | None:
+    """Only a Dewey background server launched as a session leader is manageable."""
+    try:
+        pid = int(path.read_text().strip())
+    except FileNotFoundError:
+        return None
+    if pid <= 1:
+        raise ValueError("Invalid server PID")
+    try:
+        if os.getsid(pid) != pid:
+            raise ValueError("Stored PID no longer names the Dewey server session")
+    except ProcessLookupError:
+        path.unlink(missing_ok=True)
+        return None
+    return pid
+
+
+def write_pid(path: Path, pid: int) -> None:
+    path.write_text(str(pid), encoding="ascii")
+
+
+def stop_pid(path: Path) -> tuple[bool, str]:
+    pid = read_pid(path)
+    if pid is None:
+        return False, "No server running"
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except PermissionError:
+        return False, f"Permission denied stopping PID {pid}"
+    except ProcessLookupError:
+        path.unlink(missing_ok=True)
+        return False, "No server running"
+    return True, f"Requested Dewey server shutdown (PID {pid})"
+
+
 def _state_dir() -> Path:
     from cli_core_yo.runtime import get_context
 
-    return get_context().xdg_paths.state
+    return get_context().settings.xdg_paths.state
 
 
 def _log_dir() -> Path:
@@ -180,12 +213,12 @@ def _resolve_deployment_code() -> str:
     value = (
         os.environ.get("DEWEY_DEPLOYMENT_CODE", "").strip()
         or os.environ.get("DEPLOYMENT_CODE", "").strip()
-        or os.environ.get("LSMC_DEPLOYMENT_CODE", "").strip()
+        or os.environ.get("DAYLILY_DEPLOYMENT_CODE", "").strip()
     )
     if not value:
         raise typer.BadParameter(
             "Dewey deployment code is required; set DEWEY_DEPLOYMENT_CODE, "
-            "DEPLOYMENT_CODE, or LSMC_DEPLOYMENT_CODE"
+            "DEPLOYMENT_CODE, or DAYLILY_DEPLOYMENT_CODE"
         )
     return value
 

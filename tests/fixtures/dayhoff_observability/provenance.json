@@ -1,7 +1,5 @@
 {
   "owner": "Dayhoff",
-  "repository": "git@github.com:lsmc-bio/dayhoff.git",
-  "source_commit": "cb1491d34a3b0420c2182117db3eb7adada05200",
   "files": [
     {
       "source_path": "contracts/observability/healthz.schema.json",

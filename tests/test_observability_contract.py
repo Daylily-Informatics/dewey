@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import asyncio
 import importlib.metadata
 import json
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
 import jsonschema
 import pytest
@@ -20,27 +18,15 @@ def _validate(name: str, payload: dict) -> None:
 
 
 def _login_operator(monkeypatch, client, *, groups=None) -> None:
-    monkeypatch.setattr(
-        "daylily_auth_cognito.browser.session.exchange_authorization_code_async",
-        lambda **kwargs: asyncio.sleep(0, result={"id_token": "header.payload.sig"}),
-    )
-    monkeypatch.setattr(
-        "dewey_service.auth.decode_jwt_claims_noverify",
-        lambda token: {
-            "email": "operator@lsmc.bio",
-            "sub": "sub-1",
-            "cognito:groups": groups or ["operators"],
-        },
-    )
+    from tests.support.auth_flow import complete_direct
 
-    login = client.get("/auth/login", follow_redirects=False)
-    redirect_url = login.headers["location"]
-    parsed = urlparse(redirect_url)
-    state = parse_qs(parsed.query)["state"][0]
-    client.get(
-        "/auth/callback",
-        params={"code": "code-1", "state": state},
-        follow_redirects=False,
+    complete_direct(
+        monkeypatch,
+        client,
+        "operator@staff.example.invalid",
+        "sub-1",
+        "Fixture Operator",
+        groups or ["dewey-readwrite"],
     )
 
 
@@ -90,7 +76,6 @@ def test_readyz_preserves_canonical_schema_for_sharing_readiness(
         "status": database_status,
         "latency_ms": 1.25,
         "detail": "synthetic database probe",
-        "observed_at": "2026-10-26T00:00:00Z",
     }
     monkeypatch.setattr("dewey_service.app.probe_database", lambda _service: dict(probe))
     schema_calls = []
@@ -108,6 +93,7 @@ def test_readyz_preserves_canonical_schema_for_sharing_readiness(
     assert body["status"] == ("ok" if expected_status == 200 else "degraded")
     assert "sharing_schema" not in body
     assert body["checks"]["database"]["status"] == database_status
+    assert body["checks"]["database"]["observed_at"]
     assert body["checks"]["database"]["details"]["sharing_schema"] == expected_schema
     assert len(schema_calls) == (1 if database_status == "ok" else 0)
 
@@ -116,6 +102,7 @@ def test_privileged_observability_routes_require_auth(client) -> None:
     for path in [
         "/health",
         "/obs_services",
+        "/obs_documentation",
         "/api_health",
         "/endpoint_health",
         "/db_health",
@@ -137,6 +124,12 @@ def test_obs_services_advertises_canonical_capabilities(client) -> None:
         {"path": "/readyz", "auth": "none", "kind": "readiness"},
         {"path": "/health", "auth": "operator_or_service_token", "kind": "summary"},
         {"path": "/obs_services", "auth": "operator_or_service_token", "kind": "discovery"},
+        {
+            "path": "/obs_documentation",
+            "auth": "operator_or_service_token",
+            "kind": "documentation",
+            "contract_version": "dayhoff.documentation.v1",
+        },
         {"path": "/api_health", "auth": "operator_or_service_token", "kind": "api_rollup"},
         {
             "path": "/endpoint_health",
@@ -146,10 +139,10 @@ def test_obs_services_advertises_canonical_capabilities(client) -> None:
         {"path": "/db_health", "auth": "operator_or_service_token", "kind": "database"},
         {"path": "/my_health", "auth": "authenticated_self", "kind": "self"},
         {"path": "/auth_health", "auth": "operator_or_service_token", "kind": "auth"},
-        {"path": "/api/anomalies", "auth": "operator_or_service_token", "kind": "anomaly_list"},
+        {"path": "/api/anomalies", "auth": "bearer_token", "kind": "anomaly_list"},
         {
             "path": "/api/anomalies/{anomaly_id}",
-            "auth": "operator_or_service_token",
+            "auth": "bearer_token",
             "kind": "anomaly_detail",
         },
         {
@@ -173,6 +166,24 @@ def test_obs_services_advertises_canonical_capabilities(client) -> None:
         "configured_services": [],
         "observed_services": [],
     }
+
+
+def test_dewey_provider_serves_only_release_content(client) -> None:
+    discovery = client.get("/obs_services", headers=_service_headers()).json()
+    publication = client.get("/obs_documentation", headers=_service_headers())
+    assert publication.status_code == 200
+    assert publication.headers["cache-control"] == "private, no-store"
+    body = publication.json()
+    _validate("obs_documentation.v1.schema.json", body)
+    assert body["contract_version"] == "dayhoff.documentation.v1"
+    assert body["service"] == discovery["service"]
+    assert body["version"] == discovery["build"]["version"]
+    assert [item["id"] for item in body["documents"]] == ["trace-storage-revisions"]
+    assert [item["id"] for item in body["glossary"]] == [
+        "prefix",
+        "prefix-revision",
+        "file-version",
+    ]
 
 
 def test_health_payload_is_service_token_accessible(client, fake_service) -> None:
@@ -233,25 +244,25 @@ def test_my_health_requires_session_and_rejects_bearer(monkeypatch, client) -> N
     response = client.get("/my_health")
     assert response.status_code == 200
     body = response.json()
-    assert body["principal"]["email"] == "operator@lsmc.bio"
+    assert body["principal"]["email"] == "operator@staff.example.invalid"
     assert body["principal"]["auth_mode"] == "cognito"
     assert body["principal"]["service_principal"] is False
 
 
 def test_auth_health_reports_session_and_service_token_modes(monkeypatch, client) -> None:
-    client.get("/health", headers=_service_headers())
     _login_operator(monkeypatch, client)
-    client.get("/ui")
+    assert client.get("/health").status_code == 200
 
+    # The explicit credential selects service authentication even with a live cookie.
     response = client.get("/auth_health", headers=_service_headers())
     assert response.status_code == 200
     body = response.json()
     assert body["projection"]["state"] == "ready"
     assert body["auth"]["cognito_configured"] is True
     assert body["auth"]["status_counts"]["ok"] >= 2
-    modes = {item["mode"] for item in body["auth"]["recent"]}
-    assert "service_token" in modes
-    assert "cognito" in modes
+    current, previous = body["auth"]["recent"][:2]
+    assert current["mode"] == "service_token" and current["service_principal"] is True
+    assert previous["mode"] == "cognito" and previous["service_principal"] is False
     assert body["auth"]["sessions"]["supported"] is False
     assert body["auth"]["sessions"]["active_session_count"] is None
 

@@ -41,7 +41,7 @@ def resolve_git_metadata(repo_root: Path | None = None) -> dict[str, str]:
         branch = os.environ.get("DEWEY_BUILD_BRANCH", "")
         if (
             not re.fullmatch(r"[0-9a-f]{40}", revision)
-            or revision != os.environ.get("LSMC_RELEASE_SHA")
+            or revision != os.environ.get("DAYLILY_RELEASE_SHA")
             or not branch
         ):
             raise RuntimeError(

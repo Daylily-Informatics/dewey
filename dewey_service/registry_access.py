@@ -9,22 +9,39 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlencode
+from uuid import UUID
 
 from fastapi import HTTPException, Request
 from fastapi.security.utils import get_authorization_scheme_param
-from sqlalchemy import and_, exists, false, func, literal, or_, select, true
+from sqlalchemy import and_, case, exists, false, func, literal, or_, select, true
 from sqlalchemy.orm import aliased
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, RedirectResponse
 
-from dewey_service.dag_auth import dedicated_dag_actor, is_canonical_dag_get
+from dewey_service.dag_auth import dedicated_dag_actor
+from dewey_service.settings import Settings, get_settings
+from dewey_service.staff_session import StaffSessionEnded
+from dewey_service.ui_errors import access_error_response
+
+if TYPE_CHECKING:
+    from dewey_service.owy_prefix_auth import Scope
 
 POLICY_TEMPLATE = "access/registry_policy/generic/1.0/"
 TOKEN_TEMPLATE = "access/api_client/generic/1.0/"
 OPERATION_TEMPLATE = "operational/storage_operation/generic/1.0/"
 REGISTRY_TYPES = {"artifact", "artifact_set"}
+
+
+def personal_token_status(record: dict[str, Any], now: datetime) -> str:
+    status = record["status"]
+    if status == "active" and datetime.fromisoformat(record["expires_at"]) <= now:
+        return "expired"
+    return status
 
 
 @dataclass(frozen=True)
@@ -42,6 +59,14 @@ class Principal:
     email_verified: bool = False
     recipient_only: bool = False
     token_euid: str = ""
+    tenant_ids: tuple[str, ...] = ()
+    registry_tenant: UUID | None = None
+    owy_scope: Scope | None = None
+    pool_rule_tenant: UUID | None = None
+    plan_evidence_writer: bool = False
+    atlas_staff_customers: tuple[str, ...] | None = None
+    atlas_all_customers: bool = False
+    atlas_staff_custody_tenant_id: str | None = None
 
     @property
     def admin(self) -> bool:
@@ -54,6 +79,40 @@ class Principal:
 
 _PRINCIPAL: ContextVar[Principal | None] = ContextVar("dewey_registry_principal", default=None)
 _MAINTENANCE: ContextVar[bool] = ContextVar("dewey_registry_maintenance", default=False)
+
+
+# HTTP workers use their own app's settings. CLI operations use the selected deployment.
+_REQUEST_SETTINGS: ContextVar[Settings | None] = ContextVar("dewey_request_settings", default=None)
+
+
+def access_settings() -> Settings:
+    settings = _REQUEST_SETTINGS.get()
+    return get_settings() if settings is None else settings
+
+
+def is_staff_email(email: str) -> bool:
+    domain = access_settings().registry_staff_domain
+    return bool(domain and email.count("@") == 1 and email.rpartition("@")[2].lower() == domain)
+
+
+def require_internal_person(request, actor, *, session_only=False):
+    from dewey_service.share_context import require_trusted_tailnet
+
+    require_trusted_tailnet(request)
+    return require_internal_identity(actor, session_only=session_only)
+
+
+def require_internal_identity(actor, *, session_only=False):
+    if (
+        actor is None
+        or actor.service
+        or actor.recipient_only
+        or not actor.email_verified
+        or not is_staff_email(actor.email)
+        or (session_only and (actor.token_euid or not actor.identity_grant_id))
+    ):
+        raise HTTPException(403, "A verified internal Dewey user is required")
+    return actor
 
 
 def current_principal() -> Principal | None:
@@ -116,8 +175,20 @@ def share_clause(data, actor: Principal, *, active_only: bool = True):
     return owner_clause(data, actor)
 
 
-def direct_record_clause(session, model, action: str = "metadata"):
-    """Correlated SQL predicate; permission filtering precedes pagination/counts."""
+def direct_record_clause(session, model, action: str = "metadata", *, batch=False):
+    from dewey_service import atlas_session_records
+    from dewey_service.atlas_manifests import record_access
+
+    standard = _registry_acl_clause(session, model, action, batch=batch)
+    actor = current_principal()
+    protected = atlas_session_records.record_access(model, actor, action)
+    if maintenance_mode():
+        return and_(standard, protected)
+    return and_(standard, protected, record_access(model, actor, action))
+
+
+def _registry_acl_clause(session, model, action, *, batch=False):
+    """Apply the record policy in SQL before pagination and counts."""
     from daylily_tapdb import generic_instance, generic_instance_lineage
 
     actor = _PRINCIPAL.get()
@@ -143,30 +214,80 @@ def direct_record_clause(session, model, action: str = "metadata"):
             )
     elif actor.email:
         allowed = or_(allowed, data[f"{action}_users"].contains([actor.email]))
-    policy_grant = exists(
-        select(literal(1))
-        .select_from(edge)
-        .join(policy, policy.uid == edge.child_instance_uid)
+    if action == "share":
+        from dewey_service.atlas_commercial_delivery import current_grant
+
+        delivery = current_grant()
+        if delivery and delivery[1]:
+            allowed = or_(
+                allowed,
+                and_(
+                    model.euid.in_(delivery[1]),
+                    model.type == "artifact",
+                    data["explicit_restriction"].astext == "false",
+                    data["download"]["scope"].astext == "internal",
+                ),
+            )
+        from dewey_service.qeo_source import current_target
+
+        target = current_target()
+        if target:
+            allowed = or_(
+                allowed,
+                and_(
+                    model.euid == target,
+                    data["explicit_restriction"].astext == "false",
+                    data["download"]["scope"].astext == "internal",
+                ),
+            )
+    if action == "edit":
+        from dewey_service.qeo_source import current_reference_target
+
+        target = current_reference_target()
+        if target:
+            allowed = or_(
+                allowed,
+                and_(
+                    model.euid == target,
+                    data["explicit_restriction"].astext == "false",
+                    data["download"]["scope"].astext == "internal",
+                ),
+            )
+    grants = (
+        select(edge.parent_instance_uid)
+        .join_from(edge, policy, policy.uid == edge.child_instance_uid)
         .where(
-            edge.parent_instance_uid == model.uid,
             edge.relationship_type == "registry_policy",
             edge.is_deleted.is_(False),
             policy.is_deleted.is_(False),
             policy.type == "registry_policy",
             allowed,
         )
-    ).correlate(model)
-    return and_(model.bstatus != "archived", policy_grant)
+    )
+    # Read grants depend only on the actor and policy. A semijoin lets the
+    # planner use the same eligible parents for multiple result rows.
+    if batch and action in {"metadata", "download"}:
+        granted = model.uid.in_(grants.where(edge.parent_instance_uid.is_not(None)))
+    else:
+        granted = exists(grants.where(edge.parent_instance_uid == model.uid)).correlate(model)
+    return and_(model.bstatus != "archived", granted)
 
 
-def record_clause(session, model, action: str = "metadata"):
+def record_clause(session, model, action: str = "metadata", *, batch_ancestors=False):
     """A child cannot bypass a protected ancestor through another registration."""
     from daylily_tapdb import generic_instance, generic_instance_lineage
 
     actor = _PRINCIPAL.get()
-    direct = direct_record_clause(session, model, action)
+    direct = direct_record_clause(session, model, action, batch=batch_ancestors)
     if maintenance_mode() or (actor is not None and actor.admin):
         return direct
+    # S3 inheritance needs a complete coordinate. CASE keeps PostgreSQL from
+    # visiting artifact/policy subplans for ordinary, coordinate-free sets.
+    coordinates = and_(
+        model.json_addl["storage_backend"].astext == "s3",
+        model.json_addl["bucket"].astext.is_not(None),
+        model.json_addl["key"].astext.is_not(None),
+    )
     if action in {"metadata", "download"} and actor is not None:
         grant_parent = aliased(generic_instance)
         own_policy = aliased(generic_instance)
@@ -183,27 +304,76 @@ def record_clause(session, model, action: str = "metadata"):
                 own_policy.json_addl["explicit_restriction"].astext == "true",
             )
         ).correlate(model)
+        prefix_filters = (
+            grant_parent.type == "artifact",
+            grant_parent.is_deleted.is_(False),
+            grant_parent.json_addl["storage_kind"].astext == "prefix",
+            grant_parent.json_addl["storage_backend"].astext == "s3",
+        )
+        prefix = select(
+            grant_parent.uid,
+            grant_parent.domain_code,
+            grant_parent.issuer_app_code,
+            grant_parent.json_addl["bucket"].astext.label("bucket"),
+            grant_parent.json_addl["key"].astext.label("key"),
+        ).where(
+            *prefix_filters,
+            direct_record_clause(session, grant_parent, action, batch=batch_ancestors),
+        )
+        if batch_ancestors:
+            prefixes = prefix.cte("granted_s3_prefixes").prefix_with(
+                "MATERIALIZED", dialect="postgresql"
+            )
+        else:
+            prefixes = prefix.subquery()
         inherited = exists(
             select(literal(1))
-            .select_from(grant_parent)
+            .select_from(prefixes)
             .where(
-                grant_parent.uid != model.uid,
-                grant_parent.type == "artifact",
-                grant_parent.is_deleted.is_(False),
-                grant_parent.domain_code == model.domain_code,
-                grant_parent.issuer_app_code == model.issuer_app_code,
-                grant_parent.json_addl["storage_kind"].astext == "prefix",
-                grant_parent.json_addl["storage_backend"].astext == "s3",
-                model.json_addl["storage_backend"].astext == "s3",
-                grant_parent.json_addl["bucket"].astext == model.json_addl["bucket"].astext,
-                func.left(
-                    model.json_addl["key"].astext, func.length(grant_parent.json_addl["key"].astext)
-                )
-                == grant_parent.json_addl["key"].astext,
-                direct_record_clause(session, grant_parent, action),
+                prefixes.c.uid != model.uid,
+                prefixes.c.domain_code == model.domain_code,
+                prefixes.c.issuer_app_code == model.issuer_app_code,
+                prefixes.c.bucket == model.json_addl["bucket"].astext,
+                func.left(model.json_addl["key"].astext, func.length(prefixes.c.key))
+                == prefixes.c.key,
             )
         ).correlate(model)
-        direct = or_(direct, and_(model.bstatus != "archived", ~explicitly_restricted, inherited))
+        direct = or_(
+            direct,
+            case(
+                (
+                    coordinates,
+                    and_(
+                        model.bstatus != "archived",
+                        ~explicitly_restricted,
+                        inherited,
+                    ),
+                ),
+                else_=false(),
+            ),
+        )
+    if batch_ancestors:
+        denied = _denied_storage_ancestors(session, action)
+        key = model.json_addl["key"].astext
+        blocked = exists(
+            select(literal(1))
+            .select_from(denied)
+            .where(
+                denied.c.uid != model.uid,
+                denied.c.domain_code == model.domain_code,
+                denied.c.issuer_app_code == model.issuer_app_code,
+                model.json_addl["storage_backend"].astext == "s3",
+                denied.c.bucket == model.json_addl["bucket"].astext,
+                or_(
+                    denied.c.key == key,
+                    and_(
+                        denied.c.kind == "prefix",
+                        func.left(key, func.length(denied.c.key)) == denied.c.key,
+                    ),
+                ),
+            )
+        ).correlate(model)
+        return and_(direct, case((coordinates, ~blocked), else_=true()))
     parent = aliased(generic_instance)
     policy = aliased(generic_instance)
     edge = aliased(generic_instance_lineage)
@@ -228,29 +398,107 @@ def record_clause(session, model, action: str = "metadata"):
             parent.domain_code == model.domain_code,
             parent.issuer_app_code == model.issuer_app_code,
             parent.is_deleted.is_(False),
-            or_(parent.bstatus == "archived", restricted),
-            parent.json_addl["storage_backend"].astext == "s3",
-            model.json_addl["storage_backend"].astext == "s3",
-            parent.json_addl["bucket"].astext == model.json_addl["bucket"].astext,
-            or_(
-                parent.json_addl["key"].astext == model.json_addl["key"].astext,
-                and_(
-                    parent.json_addl["storage_kind"].astext == "prefix",
-                    func.left(
-                        model.json_addl["key"].astext, func.length(parent.json_addl["key"].astext)
-                    )
-                    == parent.json_addl["key"].astext,
+            # PostgreSQL may otherwise run the correlated policy subplans for
+            # unrelated artifacts before checking their storage coordinates.
+            # Keep indexable tenant/type filters outside CASE; evaluate policy
+            # only for an actual exact alias or prefix ancestor. NULL relevance
+            # never matched the former AND predicate and still does not match.
+            case(
+                (
+                    and_(
+                        parent.json_addl["storage_backend"].astext == "s3",
+                        model.json_addl["storage_backend"].astext == "s3",
+                        parent.json_addl["bucket"].astext == model.json_addl["bucket"].astext,
+                        or_(
+                            parent.json_addl["key"].astext == model.json_addl["key"].astext,
+                            and_(
+                                parent.json_addl["storage_kind"].astext == "prefix",
+                                func.left(
+                                    model.json_addl["key"].astext,
+                                    func.length(parent.json_addl["key"].astext),
+                                )
+                                == parent.json_addl["key"].astext,
+                            ),
+                        ),
+                    ),
+                    and_(
+                        or_(parent.bstatus == "archived", restricted),
+                        ~direct_record_clause(
+                            session, parent, "download" if action == "download" else "metadata"
+                        ),
+                    ),
                 ),
+                else_=false(),
             ),
+        )
+    ).correlate(model)
+    return and_(direct, case((coordinates, ~ancestor_denied), else_=true()))
+
+
+def _denied_storage_ancestors(session, action):
+    """Evaluate restricted or archived ancestor coordinates once per discovery query."""
+    from daylily_tapdb import generic_instance, generic_instance_lineage
+
+    parent = aliased(generic_instance)
+    edge = aliased(generic_instance_lineage)
+    policy = aliased(generic_instance)
+    restricted_ids = (
+        select(edge.parent_instance_uid)
+        .join_from(edge, policy, edge.child_instance_uid == policy.uid)
+        .where(
+            edge.relationship_type == "registry_policy",
+            edge.is_deleted.is_(False),
+            policy.is_deleted.is_(False),
+            policy.json_addl["explicit_restriction"].astext == "true",
+        )
+    )
+    # Only archived and explicitly restricted records can deny descendants.
+    protected = (
+        select(parent.uid)
+        .where(
+            parent.type == "artifact",
+            parent.is_deleted.is_(False),
+            parent.json_addl["storage_backend"].astext == "s3",
+            or_(parent.bstatus == "archived", parent.uid.in_(restricted_ids)),
+        )
+        .cte("protected_s3_ancestors")
+        .prefix_with("MATERIALIZED", dialect="postgresql")
+    )
+    return (
+        select(
+            parent.uid,
+            parent.domain_code,
+            parent.issuer_app_code,
+            parent.json_addl["bucket"].astext.label("bucket"),
+            parent.json_addl["key"].astext.label("key"),
+            parent.json_addl["storage_kind"].astext.label("kind"),
+        )
+        .join_from(parent, protected, parent.uid == protected.c.uid)
+        .where(
             ~direct_record_clause(
                 session, parent, "download" if action == "download" else "metadata"
             ),
         )
-    ).correlate(model)
-    return and_(direct, ~ancestor_denied)
+        .cte("denied_s3_ancestors")
+        .prefix_with("MATERIALIZED", dialect="postgresql")
+    )
 
 
-def visibility_clause(session, model, *, types=None):
+def visibility_clause(session, model, *, types=None, batch_ancestors=False):
+    from dewey_service import atlas_session_records
+    from dewey_service.atlas_manifests import record_access
+
+    standard = _registry_visibility(session, model, types, batch_ancestors=batch_ancestors)
+    actor = current_principal()
+    protected = atlas_session_records.record_access(model, actor, "metadata")
+    if actor is not None and actor.registry_tenant is not None:
+        standard = and_(standard, model.tenant_id == actor.registry_tenant)
+    if maintenance_mode():
+        return and_(standard, protected)
+    return and_(standard, protected, record_access(model, actor, "metadata"))
+
+
+def _registry_visibility(session, model, types, *, batch_ancestors=False):
     actor = _PRINCIPAL.get()
     if maintenance_mode():
         return true()
@@ -271,7 +519,7 @@ def visibility_clause(session, model, *, types=None):
     if actor is None:
         return false()
     if types and set(types) <= REGISTRY_TYPES:
-        return record_clause(session, model)
+        return record_clause(session, model, batch_ancestors=batch_ancestors)
     if types and not set(types) & {
         *REGISTRY_TYPES,
         "share",
@@ -373,7 +621,17 @@ def require_record(backend, session, record, action: str):
 
 
 def default_policy(actor: Principal) -> dict[str, Any]:
-    audience = {"scope": "internal", "users": [], "domains": [], "groups": []}
+    private_owner = (
+        actor.pool_rule_tenant is not None
+        or actor.plan_evidence_writer
+        or (actor.owy_scope is not None and actor.owy_scope.handoff is not None)
+    )
+    audience = {
+        "scope": "private" if private_owner else "internal",
+        "users": [],
+        "domains": [],
+        "groups": [],
+    }
     return {
         "owner_subject": actor.subject,
         "owner_email": actor.email,
@@ -381,7 +639,7 @@ def default_policy(actor: Principal) -> dict[str, Any]:
         "download": dict(audience),
         "edit_users": [],
         "share_users": [],
-        "explicit_restriction": False,
+        "explicit_restriction": private_owner,
     }
 
 
@@ -424,56 +682,170 @@ def validate_policy(value: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _admin_path(path: str) -> bool:
+    return (
+        path.startswith(("/tapdb", "/api/dag", "/admin", "/ui/anomalies", "/ui/observability"))
+        or path == "/graph"
+    )
+
+
+def _observation_request(request: Request) -> bool:
+    # These private JSON endpoints outside /api/ enforce their own permissions.
+    return request.method == "GET" and request.scope["path"] in {
+        "/health",
+        "/obs_services",
+        "/obs_documentation",
+        "/api_health",
+        "/endpoint_health",
+        "/db_health",
+        "/auth_health",
+        "/my_health",
+    }
+
+
+def _management_login(request: Request) -> RedirectResponse | None:
+    """Return only to a local management page. Never repeat a write or forward a query."""
+    from dewey_service.share_routing import public_recipient_route
+
+    path = request.scope["path"]
+    if (
+        request.method != "GET"
+        or not getattr(request.state, "trusted_tailnet", False)
+        or getattr(request.state, "public_recipient", False)
+        or request.headers.get("authorization")
+        or path.startswith(("/api/", "/__dewey_preview/", "/static/"))
+        or path in {"/healthz", "/readyz"}
+        or (path != "/" and public_recipient_route(request.method, path))
+        or _observation_request(request)
+    ):
+        return None
+    target = "/login"
+    if (
+        not _admin_path(path)
+        and path.startswith("/")
+        and "//" not in path
+        and not any(part in {".", ".."} for part in path.split("/"))
+        and not any(ch in path for ch in "\\?#%")
+        and path.isprintable()
+    ):
+        target += "?" + urlencode({"next": path})
+    return RedirectResponse(
+        target,
+        status_code=303,
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+
 class RegistryPrincipalMiddleware(BaseHTTPMiddleware):
     """Runs inside SessionMiddleware; records authenticated personal-token requests."""
+
     async def dispatch(self, request: Request, call_next):
-        response = await self._dispatch(request, call_next)
+        token = _REQUEST_SETTINGS.set(request.app.state.settings)
+        try:
+            response = await self._dispatch(request, call_next)
+        finally:
+            _REQUEST_SETTINGS.reset(token)
+        if getattr(request.state, "clear_dewey_cookie", False):
+            request.app.state.web_session_config.browser.logout(request, response)
         actor = getattr(request.state, "registry_principal", None)
         if actor is not None and actor.token_euid:
-            from starlette.concurrency import run_in_threadpool
+            route = request.scope.get("route").path if request.scope.get("route") else "unmatched"
+            receipt = (actor.token_euid, request.method, route, response.status_code)
+            if getattr(request.state, "registry_token_audit", None) == receipt:
+                # This exact successful response was audited in its registration
+                # transaction; no second post-commit connection is needed.
+                return response
             from dewey_service.audit import authenticated_user_email_context
 
             def record():
                 with principal_context(actor), authenticated_user_email_context(actor.email):
                     request.app.state.service.record_token_request(
-                        actor, method=request.method,
-                        route=request.scope.get("route").path if request.scope.get("route") else "unmatched",
+                        actor,
+                        method=request.method,
+                        route=route,
                         status_code=response.status_code,
                     )
+
             await run_in_threadpool(record)
         return response
 
     async def _dispatch(self, request: Request, call_next):
-        from dewey_service.auth import _load_ui_profile
+        from dewey_service.auth import _load_ui_profile, clear_browser_identity
+        from dewey_service.browser_identity import clear_session_principal
+        from dewey_service.share_routing import public_recipient_route
 
         settings = request.app.state.settings
         actor = None
         try:
+            from dewey_service.pool_rule_evaluator import TOKEN_PREFIX, handle
+
+            scheme, bearer = get_authorization_scheme_param(request.headers.get("authorization"))
+            from dewey_service import owy_prefix_auth, plan_evidence
+
+            if any(
+                owy_prefix_auth.TOKEN_PREFIX in header
+                for header in request.headers.getlist("authorization")
+            ):
+                actor = owy_prefix_auth.authenticate(request, bearer)
+
+            if scheme.lower() == "bearer" and bearer.startswith(plan_evidence.TOKEN_PREFIX):
+                return await plan_evidence.handle(request, bearer)
+            if scheme.lower() == "bearer" and bearer.startswith(TOKEN_PREFIX):
+                return await handle(request, bearer)
             # An expired credential must not prevent a new OAuth flow or logout.
             # These endpoints establish/clear identity and never consume a share.
-            auth_path = request.url.path in {
+            path = request.url.path
+            auth_path = path in {
+                "/healthz",
+                "/readyz",
                 "/login",
                 "/auth/login",
                 "/auth/callback",
-                "/auth/lsmc/callback",
+                "/auth/daylily/callback",
                 "/auth/error",
                 "/auth/logout",
                 "/logout",
-            }
-            profile = None if auth_path else _load_ui_profile(request)
+                "/signed-out",
+            } or (path.startswith("/static/") and public_recipient_route(request.method, path))
+            profile = None
+            if not auth_path and (
+                actor is not None
+                or request.headers.get("authorization")
+                or request.headers.get("x-daylily-delegation")
+            ):
+                # Explicit API credentials neither inherit nor depend on a browser cookie.
+                clear_session_principal(request)
+            elif not auth_path:
+                try:
+                    profile = await run_in_threadpool(_load_ui_profile, request)
+                    if (
+                        getattr(request.state, "cognito_auth_reason", None) == "session_expired"
+                        and settings.auth_mode == "external_broker"
+                    ):
+                        raise StaffSessionEnded()
+                except StaffSessionEnded as exc:
+                    request.state.clear_dewey_cookie = True
+                    await run_in_threadpool(clear_browser_identity, request)
+                    if (
+                        "text/html" in request.headers.get("accept", "").lower()
+                        and (login := _management_login(request)) is not None
+                    ):
+                        return login
+                    return access_error_response(request, exc.detail, status_code=401)
+                if getattr(request.state, "cognito_auth_reason", None) == "session_expired":
+                    request.state.clear_dewey_cookie = True
             if profile:
                 email = profile["email"].lower()
                 binding = {}
                 if profile.get("identity_grant_id"):
-                    from starlette.concurrency import run_in_threadpool
-
-                    from dewey_service.recipient_identity import verify_recipient_binding
+                    from dewey_service.recipient_identity import verify_browser_binding
 
                     binding = await run_in_threadpool(
-                        verify_recipient_binding,
+                        verify_browser_binding,
                         settings,
                         grant_id=profile["identity_grant_id"],
                         revision=profile["identity_revision"],
+                        recipient_only=profile.get("recipient_only") is True,
                     )
                     if binding["email"] != email or binding["canonical_user_id"] != profile["sub"]:
                         raise HTTPException(401, "Recipient identity changed; sign in again")
@@ -483,13 +855,20 @@ class RegistryPrincipalMiddleware(BaseHTTPMiddleware):
                     roles=tuple(profile["roles"]),
                     groups=tuple(profile["groups"]),
                     internal=(
-                        "lsmc:internal-user" in profile["groups"]
+                        "daylily:internal-user" in profile["groups"]
                         or email.rpartition("@")[2] in settings.registry_internal_domains
                     ),
+                    tenant_ids=tuple(profile.get("tenant_ids", ())),
                     identity_grant_id=binding.get("grant_id", ""),
                     identity_revision=binding.get("revision", 0),
                     identity_expires_at=binding.get("expires_at", ""),
-                    email_verified=binding.get("email_verified") is True,
+                    email_verified=(
+                        binding.get("email_verified") is True
+                        or (
+                            settings.auth_mode == "cognito"
+                            and profile.get("email_verified") is True
+                        )
+                    ),
                     recipient_only=bool(profile.get("recipient_only", False)),
                 )
             authorization = request.headers.get("authorization", "")
@@ -507,20 +886,30 @@ class RegistryPrincipalMiddleware(BaseHTTPMiddleware):
                     actor = Principal(
                         subject=identity["subject"],
                         roles=tuple(identity["roles"]),
+                        registry_tenant=UUID(identity["tenant_id"])
+                        if "tenant_id" in identity
+                        else None,
+                        tenant_ids=(identity["tenant_id"],) if "tenant_id" in identity else (),
                         internal=True,
                         service=True,
                     )
                 elif token.startswith("dewey_user_"):
-                    from starlette.concurrency import run_in_threadpool
-
                     actor = await run_in_threadpool(
                         request.app.state.service.authenticate_registry_token, token
                     )
             request.state.registry_principal = actor
-            path = request.url.path
+            recipient_route = public_recipient_route(request.method, path) or path.startswith(
+                "/__dewey_preview/"
+            )
+            if (
+                getattr(request.state, "public_recipient", False)
+                and actor is not None
+                and actor.service
+            ):
+                raise HTTPException(403, "The recipient listener requires a verified person")
+            if actor is not None and not actor.service and not recipient_route:
+                require_internal_person(request, actor)
             if actor is not None and actor.recipient_only:
-                from dewey_service.share_routing import public_recipient_route
-
                 if path == "/" and "text/html" not in request.headers.get("accept", ""):
                     return JSONResponse(
                         {"detail": "This credential is limited to shared content"}, status_code=403
@@ -528,43 +917,87 @@ class RegistryPrincipalMiddleware(BaseHTTPMiddleware):
                 if not public_recipient_route(request.method, path) and not path.startswith(
                     "/__dewey_preview/"
                 ):
-                    return JSONResponse(
-                        {"detail": "This credential is limited to shared content"}, status_code=403
+                    return access_error_response(
+                        request, "This credential is limited to shared content", status_code=403
                     )
             dag_reader = None
-            if is_canonical_dag_get(request):
-                scheme, token = get_authorization_scheme_param(authorization)
-                if scheme.lower() == "bearer":
-                    dag_reader = dedicated_dag_actor(request, settings, token)
-            admin_path = (
-                path.startswith(
-                    ("/tapdb", "/api/dag", "/admin", "/ui/anomalies", "/ui/observability")
+            if scheme.lower() == "bearer":
+                dag_reader = dedicated_dag_actor(request, settings, bearer)
+            # The private integration routes below validate their own signed service
+            # or delegation credential. All other human surfaces require a session.
+            delegated = bool(request.headers.get("X-DAYLILY-Delegation")) and (
+                path.startswith(("/api/v1/annotations/", "/api/v1/atlas/artifacts/"))
+                or path == "/api/v1/atlas/artifacts"
+                or (
+                    path.startswith("/api/v1/records/")
+                    and path.endswith(("/atlas-preview", "/ocr-highlight"))
                 )
-                or path == "/graph"
             )
+            qeo_private = request.method == "POST" and path in {
+                "/api/v1/qeo/report-source",
+                "/api/v1/qeo/report-evidence",
+                "/api/v1/resolve/multiqc",
+            }
+            from dewey_service.atlas_commercial_delivery import (
+                AUTHORIZATION_HEADER,
+                is_delivery_route,
+            )
+
+            commercial = bool(request.headers.get(AUTHORIZATION_HEADER)) and is_delivery_route(
+                request.method, path
+            )
+            private_machine = (
+                dag_reader is not None
+                or delegated
+                or qeo_private
+                or commercial
+                or (request.method == "POST" and path == "/api/v2/sequencer-runs/register")
+            )
+            if actor is None and not (
+                recipient_route or auth_path or private_machine or path in {"/healthz", "/readyz"}
+            ):
+                if (login := _management_login(request)) is not None:
+                    return login
+                raise HTTPException(401, "Sign in to Dewey on Tailscale")
+            if (
+                actor is not None
+                and actor.service
+                and not path.startswith("/api/")
+                and not _observation_request(request)
+            ):
+                raise HTTPException(403, "Service credentials are limited to private APIs")
             if path.startswith("/tapdb/change-password"):
-                return JSONResponse(
-                    {"detail": "Credentials are managed by shared LSMC login"}, status_code=410
+                return access_error_response(
+                    request, "Credentials are managed by shared DAYLILY login", status_code=410
                 )
-            if admin_path and dag_reader is None and (actor is None or not actor.admin):
+            if _admin_path(path) and dag_reader is None and (actor is None or not actor.admin):
                 if actor is None and not path.startswith("/api/"):
                     return RedirectResponse("/login", status_code=303)
-                return JSONResponse({"detail": "Dewey admin access required"}, status_code=403)
+                return access_error_response(
+                    request, "Dewey admin access required", status_code=403
+                )
             # Token and cookie are never forwarded to another host or logged.
             context = _PRINCIPAL.set(actor)
             request.state.registry_principal = actor
+            request.state.dag_reader = dag_reader
+            from dewey_service.atlas_session_records import permission_request
             from dewey_service.audit import authenticated_user_email_context
+            from dewey_service.staff_session import require_staff_session
+
+            staff = getattr(request.state, "verified_dewey_staff", None)
+
+            def check_session_record_access():
+                return require_staff_session(
+                    settings, staff.app_context["staff_session"], subject=actor.subject, hipaa=True
+                )
 
             try:
-                with authenticated_user_email_context(actor.email if actor else None):
+                with (
+                    authenticated_user_email_context(actor.email if actor else None),
+                    permission_request(actor, check_session_record_access if staff else None),
+                ):
                     return await call_next(request)
             finally:
                 _PRINCIPAL.reset(context)
         except HTTPException as exc:
-            if (
-                exc.status_code == 401
-                and request.url.path == "/"
-                and "text/html" in request.headers.get("accept", "")
-            ):
-                return RedirectResponse("/login?next=%2F", status_code=303)
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+            return access_error_response(request, exc.detail, status_code=exc.status_code)

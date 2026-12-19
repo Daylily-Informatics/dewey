@@ -22,50 +22,18 @@ def _required_absolute_file(name: str) -> Path:
     return path
 
 
-def _start_server(**kwargs: object) -> None:
-    from dewey_service.cli.server import start
-
-    start(**kwargs)
-
-
-def _initialize_runtime_context(config_path: Path) -> None:
-    from cli_core_yo.errors import ContextNotInitializedError
-    from cli_core_yo.runtime import get_context, initialize
-    from cli_core_yo.xdg import resolve_paths
-
-    from dewey_service.cli import spec
-
-    try:
-        get_context()
-        return
-    except ContextNotInitializedError:
-        pass
-
-    initialize(
-        spec,
-        resolve_paths(spec.xdg),
-        config_path=config_path,
-        invocation={"entrypoint": "container"},
-        backend_name="container",
-        backend_kind="container",
-        runtime_guard_mode="off",
-        runtime_check_skipped=True,
-    )
-
-
 def main() -> None:
-    config_path = _required_absolute_file("DEWEY_CONFIG")
+    """Run the foreground application directly without a fabricated CLI invocation."""
+    import uvicorn
+
+    _required_absolute_file("DEWEY_CONFIG")
     _required_absolute_file("TAPDB_CONFIG_PATH")
-    _initialize_runtime_context(config_path)
-    _start_server(
+    uvicorn.run(
+        "dewey_service.app:create_app",
+        factory=True,
         host=_required_env("HOST"),
         port=int(_required_env("PORT")),
-        reload=False,
-        ssl_enabled=False,
-        cert=None,
-        key=None,
-        background=False,
-        check_cognito_uris=False,
+        proxy_headers=False,
     )
 
 

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-lsmc-service="dewey" data-theme="dark">
+<html lang="en" data-daylily-service="dewey" data-theme="dark">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Shared with me · Dewey</title>
@@ -13,8 +13,9 @@
     .recipient-home th,.recipient-home td{text-align:left;padding:12px 10px;border-bottom:1px solid var(--line);vertical-align:top}
     .recipient-home code{overflow-wrap:anywhere}.recipient-home .expired{opacity:.75}
     .recipient-home #message{min-height:1.5em}.recipient-home #more{margin-top:16px}
-    @media(max-width:600px){.recipient-home{padding:16px 10px}.recipient-home h1{font-size:24px}}
+    @media(max-width:600px){.recipient-home{padding:16px 10px}.recipient-home h1{font-size:calc(24px + var(--dayhoff-font-offset, 0px))}}
   </style>
+  <link rel="stylesheet" href="/recipient/account?view=appearance.css">
 </head>
 <body>
 <main class="recipient-home">

@@ -4,7 +4,12 @@ import json
 import tomllib
 from pathlib import Path
 
+import yaml
+from daylily_tapdb.issuance import profile_from_config
+
 from dewey_service import tapdb_backend
+from dewey_service.integrations.tapdb_runtime import ISSUANCE_PROFILE
+from scripts.prepare_contract_db import fixture_issuance
 
 
 def _tapdb_dependency_spec() -> str:
@@ -25,12 +30,11 @@ def test_pyproject_declares_shared_library_versions() -> None:
     dependencies = pyproject["project"]["dependencies"]
     tapdb_dependency = next(dep for dep in dependencies if dep.startswith("daylily-tapdb"))
 
-    assert "cli-core-yo==2.1.1" in dependencies
-    assert "daylily-auth-cognito==2.1.5" in dependencies
-    expected_tapdb = (
-        "daylily-tapdb[aurora,gui] @ "
-        "git+https://github.com/Daylily-Informatics/daylily-tapdb.git@11.0.9"
-    )
+    assert "cli-core-yo==3.0.3" in dependencies
+    assert "daylily-auth-cognito[web,cli]==4.1.0" in dependencies
+    # TapDB owns the EUID codec and its version.
+    assert not any(dep.startswith("meridian-euid") for dep in dependencies)
+    expected_tapdb = "daylily-tapdb[aurora,gui]==19.0.3"
     assert expected_tapdb in dependencies
     assert "psycopg2-binary>=2.9.9" in dependencies
     assert tapdb_dependency == _tapdb_dependency_spec()
@@ -72,6 +76,7 @@ def test_pyproject_packages_dewey_config_template() -> None:
         "etc/*.yaml",
         "etc/*.json",
         "templates/*.html",
+        "templates/tapdb/*.html",
         "static/*",
     ]
 
@@ -111,31 +116,33 @@ def test_dockerfile_installs_postgresql_client_for_tapdb_bootstrap() -> None:
     assert "postgresql-client" in dockerfile
 
 
-def test_packaged_tapdb_registry_fixtures_match_owned_prefixes() -> None:
-    repo_root = Path(__file__).resolve().parents[1]
-    templates = json.loads(
-        (repo_root / "config" / "tapdb_templates" / "dewey" / "templates.json").read_text(
-            encoding="utf-8"
-        )
-    )["templates"]
-    domain_registry = json.loads(
-        (repo_root / "dewey_service" / "etc" / "domain_code_registry.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    prefix_registry = json.loads(
-        (repo_root / "dewey_service" / "etc" / "prefix_ownership_registry.json").read_text(
-            encoding="utf-8"
-        )
-    )
-
-    assert domain_registry["domains"] == {"Z": {"name": "dewey"}}
-    assert set(prefix_registry["ownership"]) == {"Z"}
-    assert set(prefix_registry["ownership"]["Z"]) == {
-        template["instance_prefix"] for template in templates
+def test_packaged_historical_local_registry_matches_the_v1_issuer():
+    root = Path(__file__).resolve().parents[1] / "dewey_service/etc"
+    domains = json.loads((root / "domain_code_registry.json").read_text())
+    prefixes = json.loads((root / "prefix_ownership_registry.json").read_text())
+    assert domains["domains"] == {"Z": {"name": "dewey"}}
+    assert prefixes["ownership"] == {
+        "Z": {ISSUANCE_PROFILE["template_prefix"]: {"issuer_app_code": "dewey"}}
     }
-    assert {claim["issuer_app_code"] for claim in prefix_registry["ownership"]["Z"].values()} == {
-        "dewey"
+
+
+def test_local_installation_uses_exact_dewey_roles_and_templates():
+    root = Path(__file__).resolve().parents[1]
+    local = yaml.safe_load((root / "config/tapdb-config-dewey.yaml").read_text())
+    fixture = fixture_issuance(root)
+    profile = profile_from_config(fixture)
+    assert local["meta"]["issuance_profile"] == profile.to_dict()
+    assert local["meta"]["governance_authorization"] == fixture["governance_authorization"]
+    assert local["target"]["domain_code"] == profile.site == "Z"
+    domains = json.loads(Path(fixture["domain_registry_path"]).read_text())
+    prefixes = json.loads(Path(fixture["prefix_ownership_registry_path"]).read_text())
+    assert set(domains["domains"]) == {"Z"}
+    assert prefixes["ownership"] == {
+        "Z": {token: {"issuer_app_code": "dewey"} for token in profile.role_prefixes.prefixes()}
+    }
+    templates = json.loads((root / "config/tapdb_templates/dewey/templates.json").read_text())
+    assert {row["instance_prefix"] for row in templates["templates"]} == {
+        profile.role_prefixes.generic
     }
 
 

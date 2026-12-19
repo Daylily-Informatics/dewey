@@ -4,6 +4,7 @@ import inspect
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from dewey_service.app import create_app
@@ -22,6 +23,13 @@ from dewey_service.labcore_owner_contracts import bind_request_hash
 from dewey_service.service import DeweyConflictError, DeweyNotFoundError
 from dewey_service.settings import Settings
 from tests.conftest import FakeDeweyService, explicit_application_settings
+
+
+@pytest.fixture(autouse=True)
+def isolate_receipt_service(monkeypatch):
+    # ReceiptService has no SQL worker queue.
+    monkeypatch.setattr("dewey_service.atlas_scan_ocr.drain", lambda service, settings: None)
+
 
 GOLDEN = (
     Path(__file__).resolve().parents[1]
@@ -199,7 +207,8 @@ def test_single_route_bounds_and_principal_separation(monkeypatch):
     with TestClient(create_app(settings=_settings(), service=ReceiptService())) as client:
         command = _command()
         for old in ("/api/v2/external-objects", "/api/v2/external-object-relations"):
-            assert client.post(old, headers=_headers(command), json=command).status_code == 404
+            assert old not in client.app.openapi()["paths"]
+            assert client.post(old, headers=_headers(command), json=command).status_code == 401
         path = "/api/v2/sequencer-runs/register"
         assert (
             client.post(

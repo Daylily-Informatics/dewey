@@ -1,0 +1,21 @@
+.bucket-costs{max-width:1440px;margin:0 auto;padding:28px clamp(16px,4vw,56px) 48px}
+.bucket-costs h1{margin:0 0 8px}
+.bucket-costs .refresh,.bucket-costs .section-title,.bucket-costs .pager{display:flex;align-items:baseline;justify-content:space-between;gap:8px 20px;flex-wrap:wrap}
+.bucket-costs .refresh p{margin:0;color:var(--muted);font-size:calc(.9rem + var(--dayhoff-font-offset, 0px))}
+.bucket-costs .refresh strong{color:var(--text,inherit);font-weight:600}
+.bucket-costs form{display:flex;align-items:end;flex-wrap:wrap;gap:12px 18px;margin:24px 0}
+.bucket-costs form label{display:grid;gap:5px;font-weight:600}
+.bucket-costs form input,.bucket-costs form button{min-height:36px;box-sizing:border-box}
+.bucket-costs form span,.bucket-costs .section-title span{color:var(--muted);font-size:calc(.88rem + var(--dayhoff-font-offset, 0px))}
+.bucket-costs .summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));border-block:1px solid var(--line);margin:20px 0 28px;padding:18px 0;gap:16px}
+.bucket-costs dt{color:var(--muted);font-size:calc(.88rem + var(--dayhoff-font-offset, 0px))}
+.bucket-costs dd{margin:6px 0 0;font-size:calc(clamp(1.2rem,2.5vw,1.7rem) + var(--dayhoff-font-offset, 0px));font-weight:650;font-variant-numeric:tabular-nums}
+.bucket-costs .section-title h2{font-size:calc(1.15rem + var(--dayhoff-font-offset, 0px));margin:0 0 12px}
+.bucket-costs .table-scroll{overflow-x:auto}
+.bucket-costs table{width:100%;border-collapse:collapse;font-size:calc(.88rem + var(--dayhoff-font-offset, 0px))}
+.bucket-costs th,.bucket-costs td{padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:left}
+.bucket-costs .numeric{text-align:right;font-variant-numeric:tabular-nums}
+.bucket-costs .pager{justify-content:flex-end;margin:12px 0}
+.bucket-costs details{margin:20px 0;color:var(--muted);font-size:calc(.9rem + var(--dayhoff-font-offset, 0px))}
+.bucket-costs summary{cursor:pointer}
+.bucket-costs .notice{border-left:3px solid currentColor;padding:5px 12px}

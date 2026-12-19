@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-from urllib.parse import parse_qs, urlparse
-
 import pytest
 from fastapi.testclient import TestClient
 
@@ -60,8 +57,8 @@ def test_login_page_renders_chrome_and_footer(monkeypatch, fake_service) -> None
     assert _stable_region_color_hex("us-east-1") in response.text
     assert "/static/favicon.svg" in response.text
     assert "Dewey Access Login" in response.text
-    assert "Continue with LSMC Login" in response.text
-    assert "Continue through the shared LSMC login" in response.text
+    assert "Continue with DAYLILY Login" in response.text
+    assert "Continue through the shared DAYLILY login" in response.text
     assert "Sign In with Cognito" not in response.text
     assert "Version" in response.text
     assert "9.9.9" in response.text
@@ -128,29 +125,25 @@ def test_ui_page_renders_registry_shell_after_login(monkeypatch, fake_service) -
     )
     app = create_app(settings=_settings_with_deployment(), service=fake_service)
 
-    monkeypatch.setattr(
-        "daylily_auth_cognito.browser.session.exchange_authorization_code_async",
-        lambda **kwargs: asyncio.sleep(0, result={"id_token": "header.payload.sig"}),
-    )
-    monkeypatch.setattr(
-        "dewey_service.auth.decode_jwt_claims_noverify",
-        lambda token: {
-            "email": "operator@lsmc.bio",
-            "sub": "sub-1",
-            "cognito:groups": ["platform-admin"],
-        },
-    )
+    from tests.support.auth_flow import complete_direct
 
-    with TestClient(app, base_url="https://localhost:8914") as client:
-        login = client.get("/auth/login", follow_redirects=False)
-        parsed = urlparse(login.headers["location"])
-        state = parse_qs(parsed.query)["state"][0]
-        callback = client.get(
-            "/auth/callback",
-            params={"code": "code-1", "state": state},
-            follow_redirects=False,
+    with TestClient(
+        app,
+        base_url="https://localhost:8914",
+        client=(app.state.settings.share_trusted_proxy_peer, 4300),
+        headers={
+            app.state.settings.share_ingress_assertion_header: app.state.settings.share_ingress_assertion
+        },
+    ) as client:
+        callback = complete_direct(
+            monkeypatch,
+            client,
+            "operator@staff.example.invalid",
+            "sub-1",
+            "Fixture Operator",
+            ["platform-admin"],
         )
-        assert callback.status_code == 302
+        assert callback.status_code == 303
 
         ui = client.get("/ui")
         admin = client.get("/admin")
@@ -200,11 +193,13 @@ def test_environment_chrome_can_be_disabled(monkeypatch, fake_service) -> None:
     assert "abc1234" in response.text
 
 
-def test_favicon_route_redirects_to_svg(fake_service) -> None:
-    app = create_app(settings=_settings_with_deployment(), service=fake_service)
+def test_favicon_route_redirects_to_svg(client, monkeypatch) -> None:
+    from tests.support.auth_flow import complete_direct
 
-    with TestClient(app, base_url="https://localhost:8914") as client:
-        response = client.get("/favicon.ico", follow_redirects=False)
+    complete_direct(
+        monkeypatch, client, "operator@staff.example.invalid", "sub-1", "Fixture Operator", ["dewey-readwrite"]
+    )
+    response = client.get("/favicon.ico", follow_redirects=False)
 
     assert response.status_code == 307
     assert response.headers["location"] == "/static/favicon.svg"

@@ -136,6 +136,7 @@ def test_revoked_cookie_cannot_block_new_login_or_logout(monkeypatch):
         "groups": [],
         "identity_grant_id": "fixture-expired",
         "identity_revision": 1,
+        "recipient_only": True,
     }
     monkeypatch.setattr("dewey_service.auth._load_ui_profile", lambda request: profile)
 
@@ -151,5 +152,5 @@ def test_revoked_cookie_cannot_block_new_login_or_logout(monkeypatch):
     app.add_middleware(RegistryPrincipalMiddleware)
     client = TestClient(app)
     assert client.get("/fetch/fixture-share").status_code == 401
-    for path in ("/auth/login", "/auth/lsmc/callback", "/auth/logout"):
+    for path in ("/auth/login", "/auth/daylily/callback", "/auth/logout"):
         assert client.get(path).status_code == 200

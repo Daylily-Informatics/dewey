@@ -9,7 +9,7 @@ import sqlite3
 import tarfile
 import tempfile
 from datetime import datetime
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
@@ -26,9 +26,10 @@ _MAX_INVENTORY_BYTES = 256 * 1024 * 1024
 _MAX_INVENTORY_OBJECTS = 1_000_000
 
 
-def fetch_path(share_euid: str, path: str = "") -> str:
+def fetch_path(share_euid: str, path: str = "", **parameters: str | int) -> str:
     root = "/fetch/" + quote(share_euid, safe="")
-    return root + ("/" + quote(path, safe="/") if path else "")
+    location = root + ("/" + quote(path, safe="/") if path else "")
+    return location + ("?" + urlencode(parameters) if parameters else "")
 
 
 def member_path(resolved: dict, item: dict) -> str:
@@ -72,7 +73,9 @@ def selection(resolved: dict, path: str = "") -> tuple[str | None, str]:
     return target, relative
 
 
-def _pinned_entry(service, resolved: dict, item: dict) -> dict:
+def _pinned_entry(
+    service, resolved: dict, item: dict, *, access_pins: dict[str, int] | None = None
+) -> dict:
     receipt = service.authorize_share_object(
         resolved["share_euid"], item["target_euid"], item["relative_key"], action="gateway"
     )
@@ -95,10 +98,16 @@ def _pinned_entry(service, resolved: dict, item: dict) -> dict:
         )
     if not metadata.get("ETag"):
         raise HTTPException(503, "Object storage did not supply an inventory validator")
+    from dewey_service.file_versions import gateway_read_metadata
+
     path = member_path(resolved, item)
     modified = metadata.get("LastModified")
+    parameters: dict[str, str | int] = dict(access_pins or {})
+    if path.endswith("/"):
+        parameters["download"] = "true"
     return {
         "path": path,
+        **gateway_read_metadata(receipt, metadata),
         "target_euid": item["target_euid"],
         "relative_key": item["relative_key"],
         "size": int(metadata["ContentLength"]),
@@ -107,8 +116,7 @@ def _pinned_entry(service, resolved: dict, item: dict) -> dict:
         "last_modified": modified.isoformat() if modified else None,
         "location_revision": receipt["location_revision"],
         "receipt": receipt,
-        "fetch_path": fetch_path(resolved["share_euid"], path)
-        + ("?download=true" if path.endswith("/") else ""),
+        "fetch_path": fetch_path(resolved["share_euid"], path, **parameters),
     }
 
 
@@ -119,6 +127,7 @@ def manifest_page(
     path: str = "",
     limit: int = 200,
     continuation_token: str | None = None,
+    access_pins: dict[str, int] | None = None,
 ) -> dict:
     require_share_context()
     target, prefix = selection(resolved, path)
@@ -129,7 +138,9 @@ def manifest_page(
         limit=limit,
         continuation_token=continuation_token,
     )
-    entries = [_pinned_entry(service, resolved, item) for item in page["items"]]
+    entries = [
+        _pinned_entry(service, resolved, item, access_pins=access_pins) for item in page["items"]
+    ]
     for entry in entries:
         del entry["receipt"]
     more = page.get("continuation_token")
@@ -170,6 +181,8 @@ class Inventory:
         self.db.execute(
             "CREATE TABLE entries (seq INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)"
         )
+        self.origin_heads = {}
+        self.common_grants = None
         self.count = self.total_bytes = self.metadata_bytes = self.tar_bytes = 0
         self.digest = hashlib.sha256()
         self.closed = False
@@ -211,6 +224,14 @@ class Inventory:
             raise HTTPException(
                 409, "Share paths collide as files and directories; download files individually"
             )
+        eligible = entry["receipt"]["eligible_grants"]
+        self.common_grants = (
+            list(eligible)
+            if self.common_grants is None
+            else [g for g in self.common_grants if g in eligible]
+        )
+        bucket = entry["receipt"]["bucket"]
+        self.origin_heads[bucket] = self.origin_heads.get(bucket, 0) + 1
         payload = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         length = len(payload.encode("utf-8"))
         if (
@@ -293,9 +314,12 @@ class AuditedArchiveResponse(StreamingResponse):
         self.service, self.resolved, self.inventory = service, resolved, inventory
         self.release, self.actor, self.context = release, actor, context
         self.bytes_served = self.members_completed = 0
+        self.origin_request_counts = {}
         self.completed = False
         self.current_body = None
         self.head = head
+        self.first_member = None
+        self.admitted_grant = None
         self.settings = settings
 
         async def chunks():
@@ -306,7 +330,10 @@ class AuditedArchiveResponse(StreamingResponse):
                 entry = await run_in_threadpool(next, iterator, None)
                 if entry is None:
                     break
-                metadata = await run_in_threadpool(self._open_member, entry)
+                if self.first_member is None:
+                    metadata = await run_in_threadpool(self._open_member, entry)
+                else:
+                    metadata, self.first_member = self.first_member, None
                 self.current_body = metadata.get("Body")
                 try:
                     yield _tar_header(entry)
@@ -371,6 +398,9 @@ class AuditedArchiveResponse(StreamingResponse):
                 entry["relative_key"],
                 action="gateway",
             )
+            if self.admitted_grant and self.admitted_grant not in receipt["eligible_grants"]:
+                _archive_denied(self.service, self.resolved)
+                raise HTTPException(403, "The archive grant no longer permits this member")
             previous = entry["receipt"]
             if receipt["policy_revision"] != self.resolved["policy_revision"] or any(
                 receipt.get(k) != previous.get(k)
@@ -387,6 +417,8 @@ class AuditedArchiveResponse(StreamingResponse):
                     if_match=entry["etag"],
                     request_payer=self.service._request_payer_for_bucket(receipt["bucket"]),
                 )
+            counts = self.origin_request_counts.setdefault(receipt["bucket"], {})
+            counts["GetObject"] = counts.get("GetObject", 0) + 1
             if int(result["ContentLength"]) != entry["size"] or result.get("ETag") != entry["etag"]:
                 if result.get("Body") is not None:
                     result["Body"].close()
@@ -438,6 +470,7 @@ class AuditedArchiveResponse(StreamingResponse):
                             if success
                             else "disconnect_or_failure",
                             "archive_members_completed": self.members_completed,
+                            "origin_request_counts": self.origin_request_counts,
                             "object_count": self.inventory.count,
                             "total_bytes": self.inventory.total_bytes,
                             "manifest_sha256": self.inventory.digest.hexdigest(),
@@ -446,6 +479,20 @@ class AuditedArchiveResponse(StreamingResponse):
                     )
             except Exception:
                 _LOG.exception("Could not persist archive outcome event")
+
+
+def _archive_denied(service, resolved):
+    service.append_share_event(
+        resolved["share_euid"],
+        event_type="authorization",
+        decision="deny",
+        details={
+            "action": "archive",
+            "method": "GET",
+            "status_code": 403,
+            "policy_revision": resolved["policy_revision"],
+        },
+    )
 
 
 def archive_delivery(request, service, resolved: dict, *, path: str = ""):
@@ -470,7 +517,7 @@ def archive_delivery(request, service, resolved: dict, *, path: str = ""):
             400, "Archive conditions are unsupported; use individual file validators"
         )
     release = _reserve(actor.subject)
-    inventory = None
+    inventory = response = None
     try:
         inventory = complete_inventory(service, resolved, path=path)
         service.append_share_event(
@@ -481,13 +528,16 @@ def archive_delivery(request, service, resolved: dict, *, path: str = ""):
                 "policy_revision": resolved["policy_revision"],
                 "format": "tar",
                 "method": request.method,
+                "origin_request_counts": {
+                    b: {"HeadObject": n} for b, n in inventory.origin_heads.items()
+                },
                 "object_count": inventory.count,
                 "total_bytes": inventory.total_bytes,
                 "manifest_sha256": inventory.digest.hexdigest(),
                 "inventory_complete": True,
             },
         )
-        return AuditedArchiveResponse(
+        response = AuditedArchiveResponse(
             service=service,
             resolved=resolved,
             inventory=inventory,
@@ -497,7 +547,34 @@ def archive_delivery(request, service, resolved: dict, *, path: str = ""):
             settings=request.app.state.settings,
             head=request.method == "HEAD",
         )
+        if request.method == "GET":
+            if not inventory.count:
+                raise HTTPException(404, "No eligible archive members")
+            if not inventory.common_grants:
+                _archive_denied(service, resolved)
+                raise HTTPException(403, "Choose an archive path covered by one recipient grant")
+            response.first_member = response._open_member(next(inventory.entries()))
+            response.current_body = response.first_member["Body"]
+            from dewey_service.grant_admissions import admit
+
+            try:
+                with service.backend.session_scope(commit=True) as session:
+                    _, response.admitted_grant = admit(
+                        service,
+                        session,
+                        resolved["share_euid"],
+                        resolved["policy_revision"],
+                        inventory.common_grants,
+                        "archive",
+                    )
+            except HTTPException as exc:
+                if exc.status_code == 403:
+                    _archive_denied(service, resolved)
+                raise
+        return response
     except BaseException:
+        if response is not None and response.current_body is not None:
+            response.current_body.close()
         if inventory is not None:
             inventory.close()
         release()

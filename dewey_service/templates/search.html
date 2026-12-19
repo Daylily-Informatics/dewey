@@ -1,6 +1,6 @@
 <!doctype html>
 {% from "_chrome.html" import environment_chrome, page_footer %}
-<html lang="en" data-lsmc-service="dewey" data-theme="dark">
+<html lang="en" data-daylily-service="dewey" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -47,7 +47,7 @@
         min-height: 2.1rem;
       }
       .selected-count {
-        font-size: 0.82rem;
+        font-size: calc(0.82rem + var(--dayhoff-font-offset, 0px));
       }
       .search-results-table {
         width: 100%;
@@ -80,6 +80,7 @@
         }
       }
     </style>
+    <script defer src="{{ static_url('share-forms.js') }}"></script>
   </head>
   <body>
     {{ environment_chrome(deployment, region, show_environment_chrome|default(true)) }}
@@ -244,10 +245,10 @@
                 <input type="hidden" name="download_include_metadata" value="yes" />
                 <button class="button" type="submit">Download Selected</button>
               </form>
-              <form method="post" action="/artifacts/share" class="selected-action-form" data-requires-selection="true">
+              <form method="post" data-share-form="personal" data-email="{{ profile.email|e }}" class="selected-action-form" data-requires-selection="true">
                 <input type="hidden" name="artifact_search_form_state" value='{{ export_payload_json }}' />
                 <input type="hidden" name="share_ttl_hours" value="24" />
-                <button class="button" type="submit">Quick Presigned Links</button>
+                <button class="button" type="submit">Create personal links</button>
               </form>
               <form method="post" action="/artifacts/sets/create" class="selected-action-form" data-requires-selection="true">
                 <input type="hidden" name="artifact_search_form_state" value='{{ export_payload_json }}' />
@@ -447,6 +448,7 @@
         syncCounter();
       })();
     </script>
-    <script src="{{ static_url('lsmc_ui.js') }}"></script>
+    <script src="{{ static_url('dayhoff_typography.js') }}"></script>
+    <script src="{{ static_url('daylily_ui.js') }}"></script>
   </body>
 </html>

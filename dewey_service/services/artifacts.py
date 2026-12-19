@@ -12,10 +12,13 @@ from urllib.parse import urlparse
 
 import requests
 import yaml
+from daylily_tapdb import generic_instance
+from fastapi import HTTPException
 from itsdangerous import BadSignature, SignatureExpired
 
+from dewey_service import atlas_session_records
 from dewey_service.artifact_ui import resolve_artifact_type
-from dewey_service.services.base import DeweyNotFoundError
+from dewey_service.services.base import DeweyConflictError, DeweyNotFoundError
 from dewey_service.storage import (
     StorageObject,
     StorageObjectNotFoundError,
@@ -353,8 +356,16 @@ class ArtifactServiceMixin:
             raise ValueError("storage lock requires an object-backed artifact")
         if str(artifact_payload.get("storage_backend") or "").lower() != "s3":
             raise ValueError("storage lock requires an s3-backed artifact")
+        version_id = artifact_payload.get("version_id")
+        if not version_id or version_id == "null":
+            raise ValueError("AWS retention requires an exact registered S3 VersionId")
+        if mode not in ("GOVERNANCE", "COMPLIANCE") or retain_until.tzinfo is None:
+            raise ValueError(
+                "An explicit AWS retention mode and timezone-aware expiry are required"
+            )
         storage = self._require_storage()
         storage.set_retention(
+            version_id=version_id,
             bucket=str(artifact_payload.get("bucket") or ""),
             key=str(artifact_payload.get("key") or ""),
             mode=mode,
@@ -368,15 +379,74 @@ class ArtifactServiceMixin:
         payload: dict[str, Any],
         created_at: str | None = None,
         refresh_existing: bool = False,
+        inspect_report: bool = True,
     ) -> tuple[int, dict[str, Any]]:
-        from daylily_tapdb import generic_instance
+        payload = self._normalized_artifact_payload(payload)
+        if payload["storage_backend"] == "s3":
+            # Reuse the caller's transaction rather than acquiring a second pooled
+            # connection while the registration already holds one.
+            self.require_storage_access(
+                payload["bucket"], payload["key"], action="metadata", session=session
+            )
+        if payload["storage_backend"] == "s3":
+            from dewey_service.services.share_rebind import lock_storage_coordinate
 
-        from dewey_service.registry_access import require_record
+            lock_storage_coordinate(session, payload["storage_uri"], payload.get("version_id"))
+        if inspect_report:
+            payload = self._prepare_multiqc_payload(session, payload)
+        self.backend.lock_external_key(
+            session, operation="artifact.identity", key=payload["artifact_identity_key"]
+        )
+        from dewey_service.file_versions import versioned
 
+        query = self._registry_query(session, scopes=("artifact",), authorize=False)
+        if (
+            versioned(payload)
+            or payload["storage_backend"] == "local"
+            or payload["storage_kind"] == "prefix"
+        ):
+            matches = (
+                query.filter(
+                    generic_instance.json_addl["storage_uri"].astext == payload["storage_uri"],
+                    generic_instance.json_addl["storage_kind"].astext == payload["storage_kind"],
+                    generic_instance.json_addl["version_id"].astext == payload.get("version_id"),
+                    generic_instance.json_addl["namespace"].astext == payload.get("namespace"),
+                )
+                .limit(2)
+                .all()
+            )
+            if len(matches) > 1:
+                raise DeweyConflictError("Multiple storage identities require owner reconciliation")
+            existing = matches[0] if matches else None
+        else:
+            existing = query.filter(
+                generic_instance.json_addl["artifact_identity_key"].astext
+                == payload["artifact_identity_key"]
+            ).first()
+        status, artifact = self._persist_artifact(
+            session, payload, existing, created_at=created_at, refresh_existing=refresh_existing
+        )
+        return status, self._artifact_response(artifact)
+
+    def _normalized_artifact_payload(self, payload):
         if payload["storage_kind"] not in {"object", "prefix"}:
             raise ValueError("storage_kind must be object or prefix")
-        if payload["storage_kind"] == "prefix" and payload["storage_backend"] != "s3":
-            raise ValueError("Prefixes require explicit S3 storage")
+        if payload["storage_backend"] == "local":
+            from dewey_service.prefix_revisions import local_coordinate
+
+            coordinate = local_coordinate(
+                self.backend.settings,
+                payload.get("namespace"),
+                payload["storage_uri"],
+                prefix=payload["storage_kind"] == "prefix",
+            )
+            if coordinate != (payload["bucket"], payload["key"]):
+                raise ValueError("Local storage metadata differs from the declared coordinate")
+        if payload["storage_kind"] == "prefix" and payload["storage_backend"] not in {
+            "s3",
+            "local",
+        }:
+            raise ValueError("Prefixes require S3 or an authorized local namespace")
         if payload["storage_kind"] == "object" and payload.get("node_kind") in {
             "folder",
             "prefix",
@@ -386,31 +456,30 @@ class ArtifactServiceMixin:
             "analysis_result_folder",
         }:
             raise ValueError("Object storage_kind contradicts a directory declaration")
-        payload = {
+        return {
             **payload,
             "node_kind": "folder" if payload["storage_kind"] == "prefix" else "file",
             "is_terminal": payload["storage_kind"] == "object",
         }
-        if payload["storage_backend"] == "s3":
-            self.require_storage_access(payload["bucket"], payload["key"], action="metadata")
-        if payload["storage_backend"] == "s3":
-            from dewey_service.services.share_rebind import lock_storage_coordinate
 
-            lock_storage_coordinate(session, payload["storage_uri"], payload.get("version_id"))
-        self.backend.lock_external_key(
-            session, operation="artifact.identity", key=payload["artifact_identity_key"]
-        )
-        existing = (
-            self._registry_query(session, scopes=("artifact",), authorize=False)
-            .filter(
-                generic_instance.json_addl["artifact_identity_key"].astext
-                == payload["artifact_identity_key"]
-            )
-            .first()
-        )
+    def _persist_artifact(
+        self, session, payload, existing, *, created_at=None, refresh_existing=False
+    ):
+        from dewey_service.registry_access import require_record
+
         if existing is not None:
             require_record(self.backend, session, existing, "metadata")
+            if payload.get("report_bundle") is not None and payload[
+                "report_bundle"
+            ] != normalize_instance_payload(existing).get("report_bundle"):
+                require_record(self.backend, session, existing, "edit")
+                self.backend.update_instance_json(
+                    session, existing, {"report_bundle": payload["report_bundle"]}
+                )
             if refresh_existing:
+                from dewey_service.analysis_snapshot import protect_owner_metadata
+
+                protect_owner_metadata(existing, payload["metadata"])
                 updates = dict(payload)
                 updates["created_at"] = str(
                     normalize_instance_payload(existing).get("created_at")
@@ -418,7 +487,7 @@ class ArtifactServiceMixin:
                     or utc_now_iso()
                 )
                 self.backend.update_instance_json(session, existing, updates)
-            return 200, self._artifact_response(existing)
+            return 200, existing
 
         artifact = self.backend.create_instance(
             session,
@@ -431,7 +500,10 @@ class ArtifactServiceMixin:
                 "created_at": created_at or utc_now_iso(),
             },
         )
-        return 201, self._artifact_response(artifact)
+        from dewey_service.file_versions import link_file_version
+
+        link_file_version(self, session, artifact)
+        return 201, artifact
 
     def _artifact_instance(self, session, *, artifact_euid: str, for_update: bool = False):
         artifact = self.backend.find_by_euid(
@@ -1362,6 +1434,8 @@ class ArtifactServiceMixin:
         lock_after_import: bool,
         idempotency_key: str,
         description: str | None = None,
+        pool_rule_grant=None,
+        plan_evidence=None,
     ) -> tuple[int, dict[str, Any]]:
         if not self.managed_storage_bucket:
             raise ValueError("managed_storage_bucket is required for upload sessions")
@@ -1378,6 +1452,19 @@ class ArtifactServiceMixin:
         }
         if description is not None:
             payload["description"] = description.strip() or None
+        from dewey_service.atlas_documents import registration_context_value
+
+        atlas_registration = registration_context_value()
+        if (metadata or {}).get("atlas_document_role") == atlas_session_records.ROLE and not (
+            atlas_registration and atlas_registration.get("session_record_slot")
+        ):
+            raise HTTPException(403, "Session records require an Atlas human delegation")
+        if atlas_registration is not None:
+            payload["atlas_registration"] = dict(atlas_registration)
+        if pool_rule_grant is not None:
+            payload["pool_rule_grant"] = pool_rule_grant.binding()
+        if plan_evidence is not None:
+            payload["atlas_plan_evidence"] = plan_evidence.document_binding()
         fingerprint = self._fingerprint(payload)
 
         with self.backend.session_scope(commit=True) as session:
@@ -1388,14 +1475,60 @@ class ArtifactServiceMixin:
                 fingerprint=fingerprint,
             )
             if replay is not None:
-                return replay.status_code, replay.response
+                prior = replay.response
+                direct = (
+                    atlas_registration is not None
+                    and (metadata or {}).get("registration_source") == "atlas_receiving"
+                    and atlas_registration.get("operation_id") == idempotency_key
+                )
+                if direct or plan_evidence is not None:
+                    issued = datetime.fromisoformat(prior["created_at"])
+                    if issued + timedelta(seconds=prior["expires_in"]) <= datetime.now(
+                        timezone.utc
+                    ):
+                        # The verified creator requested exactly the original payload.
+                        # Issue fresh capabilities for that same immutable location.
+                        bucket, key = prior["bucket"], prior["key"]
+                        upload = self._require_storage().generate_presigned_upload(
+                            bucket=bucket,
+                            key=key,
+                            expires_in=self.upload_session_ttl_seconds,
+                            content_type=payload["content_type"],
+                        )
+                        token = self._upload_serializer.dumps(
+                            {
+                                **payload,
+                                "bucket": bucket,
+                                "key": key,
+                                "storage_uri": prior["storage_uri"],
+                            }
+                        )
+                        return replay.status_code, {
+                            **prior,
+                            "upload_token": token,
+                            "upload_url": upload["url"],
+                            "upload_method": upload["method"],
+                            "upload_headers": upload["headers"],
+                            "created_at": utc_now_iso(),
+                            "expires_in": self.upload_session_ttl_seconds,
+                        }
+                return replay.status_code, prior
 
             storage = self._require_storage()
+            namespace = pool_rule_grant.namespace if pool_rule_grant else "uploads"
+            if plan_evidence is not None:
+                namespace = f"atlas-plan-evidence/{plan_evidence.tenant_id}"
             key = self._managed_key(
-                namespace="uploads",
+                namespace=namespace,
                 seed=f"{idempotency_key}:{fingerprint}",
                 filename=clean_filename,
             )
+            if atlas_registration and atlas_registration.get("manifest_slot"):
+                from dewey_service.atlas_manifests import key_for
+
+                key = key_for(self, atlas_registration)
+            if atlas_registration and atlas_registration.get("session_record_slot"):
+                key = atlas_session_records.key_for(self, atlas_registration)
             upload = storage.generate_presigned_upload(
                 bucket=self.managed_storage_bucket,
                 key=key,
@@ -1439,6 +1572,8 @@ class ArtifactServiceMixin:
         metadata: dict[str, Any] | None,
         idempotency_key: str,
         annotation_recovery: bool = False,
+        pool_rule_grant=None,
+        plan_evidence=None,
     ) -> tuple[int, dict[str, Any]]:
         from dewey_service.registry_access import principal
 
@@ -1456,15 +1591,52 @@ class ArtifactServiceMixin:
 
         if not isinstance(token_payload, dict):
             raise ValueError("upload_token is invalid")
+        from dewey_service.pool_rule_evaluator import require_signed_upload, retain_evidence
+
+        require_signed_upload(token_payload, pool_rule_grant, idempotency_key)
+        from dewey_service.plan_evidence import require_upload
+        from dewey_service.plan_evidence import retain_evidence as retain_plan_evidence
+
+        require_upload(token_payload, plan_evidence, idempotency_key)
+
+        from dewey_service.atlas_documents import require_upload_registrant, retain_registration
+
+        atlas_registration = require_upload_registrant(token_payload)
+        if atlas_registration and atlas_registration.get("session_record_slot"):
+            if (
+                token_payload["bucket"] != self.managed_storage_bucket
+                or token_payload["key"] != atlas_session_records.key_for(self, atlas_registration)
+                or metadata != token_payload["metadata"]
+            ):
+                raise HTTPException(403, "The signed Atlas session record changed")
 
         merged_metadata = dict(token_payload.get("metadata") or {})
+        if (
+            atlas_registration is not None
+            and metadata
+            and "atlas_document_role" in metadata
+            and metadata["atlas_document_role"] != merged_metadata.get("atlas_document_role")
+        ):
+            raise ValueError("The Atlas file role must match its signed upload reservation")
         merged_metadata.update(dict(metadata or {}))
+        if merged_metadata.get("atlas_document_role") == atlas_session_records.ROLE and not (
+            atlas_registration and atlas_registration.get("session_record_slot")
+        ):
+            raise HTTPException(403, "Session records require a signed private reservation")
         payload = {
             "upload_token": str(upload_token or "").strip(),
             "checksums": dict(checksums or {}),
             "metadata": merged_metadata,
         }
-        fingerprint = self._fingerprint(payload)
+        if (
+            atlas_registration is not None
+            and token_payload.get("metadata", {}).get("registration_source") == "atlas_receiving"
+        ):
+            # Renewed transport capabilities may sign the same original reservation
+            # at different times. The authenticated payload identifies the operation.
+            fingerprint = self._fingerprint({**payload, "upload_token": token_payload})
+        else:
+            fingerprint = self._fingerprint(payload)
 
         with self.backend.session_scope(commit=True) as session:
             replay = self._idempotency_replay(
@@ -1522,7 +1694,38 @@ class ArtifactServiceMixin:
                 payload=artifact_payload,
                 created_at=now_iso,
             )
+            if (
+                atlas_registration
+                and atlas_registration.get("manifest_slot")
+                and status_code != 201
+            ):
+                raise DeweyConflictError("A bulk manifest requires a new owner registration")
+            if (
+                atlas_registration
+                and atlas_registration.get("session_record_slot")
+                and status_code != 201
+            ):
+                raise DeweyConflictError("A session record requires a new owner registration")
             if status_code == 201:
+                if atlas_registration is not None:
+                    artifact = self._artifact_instance(session, artifact_euid=body["artifact_euid"])
+                    retain_registration(
+                        self,
+                        session,
+                        artifact=artifact,
+                        provenance=atlas_registration,
+                        payload=artifact_payload,
+                        source_etag=obj.etag,
+                        document_role=(token_payload.get("metadata") or {}).get(
+                            "atlas_document_role"
+                        ),
+                    )
+                if pool_rule_grant is not None:
+                    artifact = self._artifact_instance(session, artifact_euid=body["artifact_euid"])
+                    retain_evidence(self, session, artifact, token_payload, pool_rule_grant)
+                if plan_evidence is not None:
+                    artifact = self._artifact_instance(session, artifact_euid=body["artifact_euid"])
+                    retain_plan_evidence(session, artifact, plan_evidence)
                 self._tag_artifact_object(
                     artifact_payload=artifact_payload,
                     artifact_euid=body["artifact_euid"],
@@ -1699,20 +1902,10 @@ class ArtifactServiceMixin:
             items = self.backend.list_by_template(
                 session,
                 template_code=ARTIFACT_TEMPLATE,
+                text_filters={"artifact_type": clean_type, "producer_system": clean_producer},
                 limit=max(1, min(limit, 2000)),
             )
-            rows: list[dict[str, Any]] = []
-            for item in items:
-                payload = normalize_instance_payload(item)
-                if clean_type and str(payload.get("artifact_type") or "").lower() != clean_type:
-                    continue
-                if (
-                    clean_producer
-                    and str(payload.get("producer_system") or "").lower() != clean_producer
-                ):
-                    continue
-                rows.append(self._artifact_response(item))
-            return rows
+            return [self._artifact_response(item) for item in items]
 
     def verify_artifact_storage(
         self,
@@ -1797,6 +1990,12 @@ class ArtifactServiceMixin:
         fingerprint = self._fingerprint(payload)
 
         with self.backend.session_scope(commit=True) as session:
+            self.backend.lock_external_key(
+                session, operation="artifact.storage.lock", key=idempotency_key
+            )
+            artifact = self._registry_record(
+                session, payload["artifact_euid"], action="edit", lock=True
+            )
             replay = self._idempotency_replay(
                 session,
                 operation="artifact.storage.lock",
@@ -1806,29 +2005,37 @@ class ArtifactServiceMixin:
             if replay is not None:
                 return replay.status_code, replay.response
 
-            artifact = self.backend.find_by_euid(
-                session,
-                template_code=ARTIFACT_TEMPLATE,
-                euid=payload["artifact_euid"],
-                for_update=True,
-            )
-            if artifact is None:
-                raise DeweyNotFoundError(f"Artifact not found: {payload['artifact_euid']}")
-
             artifact_payload = normalize_instance_payload(artifact)
             if not self._artifact_is_object(artifact_payload):
                 raise ValueError("storage lock requires an object-backed artifact")
-            self._lock_artifact_payload(
-                artifact_payload=artifact_payload,
-                mode=payload["mode"],
-                retain_until=retain_until_dt,
+            now = datetime.now(timezone.utc)
+            if retain_until_dt <= now:
+                raise ValueError("The retention expiry must be in the future")
+            previous = artifact_payload.get("retain_until")
+            if previous:
+                existing_until = datetime.fromisoformat(previous)
+                if existing_until > now and (
+                    retain_until_dt < existing_until
+                    or (
+                        artifact_payload.get("retention_mode") == "COMPLIANCE"
+                        and payload["mode"] != "COMPLIANCE"
+                    )
+                ):
+                    raise ValueError("Existing AWS protection cannot be weakened")
+            from dewey_service.file_versions import protect_coordinate
+
+            result = protect_coordinate(
+                self, session, artifact, artifact_payload, payload["mode"], retain_until_dt
             )
-            self.backend.update_instance_json(
+            self.backend.update_instance_json(session, artifact, result)
+            self._registry_event(
                 session,
                 artifact,
-                {
-                    "retention_mode": payload["mode"],
-                    "retain_until": retain_until_dt.isoformat().replace("+00:00", "Z"),
+                "retention.applied",
+                details={
+                    "version_id": artifact_payload["version_id"],
+                    "mode": payload["mode"],
+                    "retain_until": payload["retain_until"],
                 },
             )
             body = self._artifact_response(artifact)

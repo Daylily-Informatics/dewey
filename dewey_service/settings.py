@@ -28,8 +28,7 @@ from dewey_service.defaults import (
 )
 from dewey_service.rbac import DEFAULT_COGNITO_GROUP_ROLE_MAP, normalize_group_role_map
 
-DEFAULT_COGNITO_DEFAULT_TENANT_ID = "00000000-0000-0000-0000-000000000000"
-DEFAULT_COGNITO_AUTO_PROVISION_ALLOWED_DOMAINS = ("lsmc.com",)
+DEFAULT_COGNITO_AUTO_PROVISION_ALLOWED_DOMAINS = ("staff.example.invalid",)
 
 DEFAULT_DEPLOYMENT_BANNER_COLOR = "#AFEEEE"
 PRODUCTION_DEPLOYMENT_NAMES = {"prod", "production"}
@@ -147,7 +146,7 @@ def _resolve_deployment_code() -> str:
     raw = (
         os.environ.get("DEWEY_DEPLOYMENT_CODE")
         or os.environ.get("DEPLOYMENT_CODE")
-        or os.environ.get("LSMC_DEPLOYMENT_CODE")
+        or os.environ.get("DAYLILY_DEPLOYMENT_CODE")
     )
     return _sanitize_deployment_code(raw)
 
@@ -222,6 +221,13 @@ def _flatten_config(config: dict[str, Any]) -> dict[str, Any]:
             if merged in {
                 "auth_cognito_group_role_map",
                 "registry_service_principals",
+                "local_storage_namespaces",
+                "owy_prefix_producers",
+                "owy_prefix_consumers",
+                "owy_member_handoffs",
+                "pool_rule_evaluator_grant",
+                "atlas_commercial_delivery_grant",
+                "atlas_plan_evidence_tests",
             } and isinstance(value, dict):
                 out[merged] = value
             elif isinstance(value, dict):
@@ -237,6 +243,7 @@ def _flatten_config(config: dict[str, Any]) -> dict[str, Any]:
         "application_dag_read_token_sha256": "dag_read_token_sha256",
         "application_dag_read_actor": "dag_read_actor",
         "application_session_secret_key": "session_secret_key",
+        "application_atlas_preview_origin": "atlas_preview_origin",
         "application_host": "host",
         "application_port": "port",
         "application_verify_ssl": "verify_ssl",
@@ -249,6 +256,7 @@ def _flatten_config(config: dict[str, Any]) -> dict[str, Any]:
         "database_domain_code": "tapdb_domain_code",
         "database_domain_registry_path": "tapdb_domain_registry_path",
         "database_prefix_ownership_registry_path": "tapdb_prefix_ownership_registry_path",
+        "database_issuance_profile_path": "tapdb_issuance_profile_path",
         "database_config_path": "tapdb_config_path",
         "aws_profile": "aws_profile",
         "aws_region": "aws_region",
@@ -282,7 +290,6 @@ def _flatten_config(config: dict[str, Any]) -> dict[str, Any]:
         "auth_cognito_user_pool_id": "cognito_user_pool_id",
         "auth_cognito_region": "cognito_region",
         "auth_cognito_allowed_email_domains": "cognito_allowed_email_domains",
-        "auth_cognito_default_tenant_id": "cognito_default_tenant_id",
         "auth_cognito_auto_provision_allowed_domains": "cognito_auto_provision_allowed_domains",
         "auth_cognito_group_role_map": "cognito_group_role_map",
         "auth_mode": "auth_mode",
@@ -297,11 +304,6 @@ def _flatten_config(config: dict[str, Any]) -> dict[str, Any]:
         "auth_external_broker_identity_url": "external_broker_identity_url",
         "auth_external_broker_identity_mint_url": "external_broker_identity_mint_url",
         "auth_external_broker_identity_revoke_url": "external_broker_identity_revoke_url",
-        "qeo_ingest_url": "qeo_ingest_url",
-        "qeo_api_token": "qeo_api_token",
-        "qeo_consumer_group": "qeo_consumer_group",
-        "qeo_timeout_seconds": "qeo_timeout_seconds",
-        "qeo_ca_bundle_path": "qeo_ca_bundle_path",
         "deployment_name": "deployment_name",
         "deployment_color": "deployment_color",
         "deployment_is_production": "deployment_is_production",
@@ -363,6 +365,14 @@ def redact_config(value: Any, path: str = "") -> Any:
 def _display_config_path(path: str) -> str:
     mapping = {
         "show_environment_chrome": "ui.show_environment_chrome",
+        "registry_internal_domains": "registry.internal_domains",
+        "registry_staff_domain": "registry.staff_domain",
+        "share_internal_domains": "share.internal_domains",
+        "qeo_source_share_domains": "qeo_source_share_domains",
+        "owy_replay_host": "owy_replay_host",
+        "owy_replay_directory": "owy_replay_directory",
+        "network_allowed_hosts": "network.allowed_hosts",
+        "network_allowed_domain_suffixes": "network.allowed_domain_suffixes",
         "deployment_name": "deployment.name",
         "deployment_color": "deployment.color",
         "deployment_is_production": "deployment.is_production",
@@ -370,6 +380,7 @@ def _display_config_path(path: str) -> str:
         "api_bearer_token": "application.api_bearer_token",
         "api_bearer_tokens": "application.api_bearer_tokens",
         "session_secret_key": "application.session_secret_key",
+        "atlas_preview_origin": "application.atlas_preview_origin",
         "host": "application.host",
         "port": "application.port",
         "verify_ssl": "application.verify_ssl",
@@ -381,7 +392,6 @@ def _display_config_path(path: str) -> str:
         "cognito_user_pool_id": "auth.cognito.user_pool_id",
         "cognito_region": "auth.cognito.region",
         "cognito_allowed_email_domains": "auth.cognito.allowed_email_domains",
-        "cognito_default_tenant_id": "auth.cognito.default_tenant_id",
         "cognito_auto_provision_allowed_domains": "auth.cognito.auto_provision_allowed_domains",
         "cognito_group_role_map": "auth.cognito.group_role_map",
         "auth_mode": "auth.mode",
@@ -396,11 +406,6 @@ def _display_config_path(path: str) -> str:
         "external_broker_identity_url": "auth.external_broker.identity_url",
         "external_broker_identity_mint_url": "auth.external_broker.identity_mint_url",
         "external_broker_identity_revoke_url": "auth.external_broker.identity_revoke_url",
-        "qeo_ingest_url": "qeo.ingest_url",
-        "qeo_api_token": "qeo.api_token",
-        "qeo_consumer_group": "qeo.consumer_group",
-        "qeo_timeout_seconds": "qeo.timeout_seconds",
-        "qeo_ca_bundle_path": "qeo.ca_bundle_path",
         "database_backend": "database.backend",
         "database_target": "database.target",
         "tapdb_client_id": "database.client_id",
@@ -409,6 +414,7 @@ def _display_config_path(path: str) -> str:
         "tapdb_domain_code": "database.domain_code",
         "tapdb_domain_registry_path": "database.domain_registry_path",
         "tapdb_prefix_ownership_registry_path": "database.prefix_ownership_registry_path",
+        "tapdb_issuance_profile_path": "database.issuance_profile_path",
         "tapdb_config_path": "database.config_path",
         "tapdb_strict_namespace": "database.strict_namespace",
         "aws_profile": "aws.profile",
@@ -454,7 +460,8 @@ def build_effective_config_rows(settings: "Settings", *, config_path: Path) -> l
                 "path": display_path,
                 "value": "<redacted>"
                 if _is_sensitive_config_path(display_path)
-                else "No expiry (null)" if path == "registry_default_share_lifetime_days" and value is None
+                else "No expiry (null)"
+                if path == "registry_default_share_lifetime_days" and value is None
                 else _display_config_value(redact_config(value, display_path)),
             }
         )
@@ -483,12 +490,33 @@ class Settings(BaseSettings):
     # Native DAG-v2 GET routes only. Keep this hash outside api_bearer_tokens.
     dag_read_token_sha256: str = ""
     dag_read_actor: str = ""
-    registry_internal_domains: list[str] = Field(default_factory=lambda: ["lsmc.com"])
+    dag_read_tapdb_config: str | None = None
+    # General ACL membership, staff-only actions and share lifetime have different scopes.
+    registry_internal_domains: list[str] = Field(default_factory=list)
+    registry_staff_domain: str = ""
+    share_internal_domains: list[str] = Field(default_factory=list)
+    qeo_source_share_domains: list[str] = Field(default_factory=list)
+    owy_replay_host: str = ""
+    owy_replay_directory: str = ""
+    local_storage_namespaces: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    owy_prefix_producers: dict[str, dict[str, Any]] = Field(default_factory=dict, repr=False)
+    owy_prefix_consumers: dict[str, dict[str, Any]] = Field(default_factory=dict, repr=False)
+    owy_member_handoffs: dict[str, dict[str, Any]] = Field(default_factory=dict, repr=False)
+    owy_prefix_tapdb_config: str = ""
     registry_service_principals: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    pool_rule_evaluator_grant: dict[str, Any] | list[dict[str, Any]] = Field(
+        default_factory=dict, repr=False
+    )
+    atlas_commercial_delivery_grant: dict[str, Any] = Field(default_factory=dict)
+    atlas_plan_evidence_tests: dict[str, Any] = Field(default_factory=dict)
+    pool_rule_evaluator_tapdb_config: str = ""
     registry_default_share_lifetime_days: int | None = Field(default=None, ge=1)
     # Dedicated read-only QEO resolver. Never add this token to api_bearer_tokens.
     qeo_resolver_token_sha256: str = ""
     qeo_resolver_token_expires_at: str = ""
+    qeo_source_token_sha256: str = ""
+    qeo_source_token_expires_at: str = ""
+    qeo_source_s3_roots: list[str] = Field(default_factory=list)
     session_secret_key: str = "dewey-session-secret-change-me"
     host: str = "127.0.0.1"
     port: int = DEFAULT_APP_PORT
@@ -507,7 +535,6 @@ class Settings(BaseSettings):
     cognito_allowed_email_domains: list[str] = Field(
         default_factory=lambda: list(DEFAULT_COGNITO_ALLOWED_EMAIL_DOMAINS)
     )
-    cognito_default_tenant_id: str = DEFAULT_COGNITO_DEFAULT_TENANT_ID
     cognito_auto_provision_allowed_domains: list[str] = Field(
         default_factory=lambda: list(DEFAULT_COGNITO_AUTO_PROVISION_ALLOWED_DOMAINS)
     )
@@ -526,17 +553,11 @@ class Settings(BaseSettings):
     external_broker_identity_mint_url: str = ""
     external_broker_identity_revoke_url: str = ""
 
-    # Explicit Dewey -> QEO outbox dispatch. Empty values disable dispatch by failing hard.
-    qeo_ingest_url: str = ""
-    qeo_api_token: str = ""
-    qeo_consumer_group: str = ""
-    qeo_timeout_seconds: int = 10
-    qeo_ca_bundle_path: str = ""
-
     deployment_name: str = ""
     deployment_color: str = ""
     deployment_is_production: bool = False
     network_allowed_hosts: list[str] = Field(default_factory=list)
+    network_allowed_domain_suffixes: list[str] = Field(default_factory=list)
     show_environment_chrome: bool = True
 
     # TapDB runtime
@@ -548,12 +569,19 @@ class Settings(BaseSettings):
     tapdb_domain_code: str = "Z"
     tapdb_domain_registry_path: str = str(DEFAULT_TAPDB_DOMAIN_REGISTRY_PATH)
     tapdb_prefix_ownership_registry_path: str = str(DEFAULT_TAPDB_PREFIX_OWNERSHIP_REGISTRY_PATH)
+    tapdb_issuance_profile_path: str = ""
     tapdb_config_path: str = ""
     tapdb_strict_namespace: int = 1
 
     # AWS defaults for TapDB wrappers
     aws_profile: str = ""
     aws_region: str = "us-west-2"
+
+    bucket_report_cache_bucket: str = ""
+    cost_report_region: str = ""
+    cost_report_account: str = ""
+    cost_report_recipient_alb: str = ""
+    cost_report_owned_buckets: list[str] = Field(default_factory=list)
 
     # Dewey-managed storage
     managed_storage_bucket: str = ""
@@ -579,10 +607,16 @@ class Settings(BaseSettings):
     share_public_ingress_assertion_header: str = "X-Dewey-Recipient-Assertion"
     share_public_ingress_assertion: str = ""
     share_application_origin: str = ""
+    atlas_preview_origin: str = ""
     share_content_host_suffix: str = ""
     share_session_generation: str = ""
 
-    @field_validator("share_application_origin")
+    @field_validator("atlas_plan_evidence_tests", mode="before")
+    @classmethod
+    def parse_plan_evidence_enrollment(cls, value):
+        return json.loads(value) if isinstance(value, str) else value
+
+    @field_validator("share_application_origin", "atlas_preview_origin")
     @classmethod
     def validate_share_origin(cls, value: str) -> str:
         if not value:
@@ -598,7 +632,7 @@ class Settings(BaseSettings):
             or parsed.fragment
             or parsed.port not in {None, 443}
         ):
-            raise ValueError("share_application_origin must be an exact HTTPS origin without path")
+            raise ValueError("Application origins must be exact HTTPS origins without path")
         return value
 
     @field_validator("share_content_host_suffix")
@@ -649,24 +683,6 @@ class Settings(BaseSettings):
     @classmethod
     def validate_external_broker_urls(cls, value: str, info):
         return _validate_optional_https_url(value, field_name=str(info.field_name))
-
-    @field_validator("qeo_ingest_url")
-    @classmethod
-    def validate_qeo_ingest_url(cls, value: str, info):
-        return _validate_optional_https_url(value, field_name=str(info.field_name))
-
-    @field_validator("qeo_ca_bundle_path")
-    @classmethod
-    def validate_qeo_ca_bundle_path(cls, value: str) -> str:
-        normalized = str(value or "").strip()
-        if not normalized:
-            return ""
-        path = Path(normalized)
-        if not path.is_absolute():
-            raise ValueError("qeo_ca_bundle_path must be an absolute file path")
-        if not path.is_file():
-            raise ValueError("qeo_ca_bundle_path does not exist")
-        return str(path)
 
     @field_validator("auth_mode")
     @classmethod
@@ -732,7 +748,9 @@ class Settings(BaseSettings):
         normalized = str(value or "").strip().strip("/")
         return normalized or "artifacts"
 
-    @field_validator("requester_pays_buckets", "share_approved_origins", mode="before")
+    @field_validator(
+        "requester_pays_buckets", "share_approved_origins", "qeo_source_s3_roots", mode="before"
+    )
     @classmethod
     def validate_string_list(cls, value: Any) -> list[str]:
         if value is None:
@@ -775,11 +793,22 @@ class Settings(BaseSettings):
         return normalize_group_role_map(value)
 
     @field_validator(
-        "cognito_allowed_email_domains", "cognito_auto_provision_allowed_domains", mode="before"
+        "cognito_allowed_email_domains",
+        "cognito_auto_provision_allowed_domains",
+        "registry_internal_domains",
+        "share_internal_domains",
+        "qeo_source_share_domains",
+        "network_allowed_domain_suffixes",
+        mode="before",
     )
     @classmethod
-    def validate_cognito_email_domains(cls, value: Any) -> list[str]:
+    def validate_domain_lists(cls, value: Any) -> list[str]:
         return _normalize_email_domains(value)
+
+    @field_validator("registry_staff_domain")
+    @classmethod
+    def normalize_staff_domain(cls, value: str) -> str:
+        return value.strip().lower()
 
     @field_validator("environment")
     @classmethod
@@ -789,14 +818,6 @@ class Settings(BaseSettings):
             raise ValueError(
                 "environment must be one of: development, staging, production, testing"
             )
-        return normalized
-
-    @field_validator("cognito_default_tenant_id")
-    @classmethod
-    def validate_cognito_default_tenant_id(cls, value: str) -> str:
-        normalized = str(value or "").strip()
-        if not normalized:
-            return DEFAULT_COGNITO_DEFAULT_TENANT_ID
         return normalized
 
     @model_validator(mode="after")
@@ -813,6 +834,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_cognito_contract(self) -> "Settings":
+        if self.owy_prefix_producers or self.owy_prefix_consumers or self.owy_member_handoffs:
+            from dewey_service.owy_prefix_auth import validate_settings
+
+            validate_settings(self)
         for fingerprint, identity in self.registry_service_principals.items():
             if (
                 not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
@@ -821,6 +846,16 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Registry service principals require a SHA256 fingerprint and explicit subject"
                 )
+            if "tenant_id" in identity:
+                from uuid import UUID
+
+                tenant = identity["tenant_id"]
+                if (
+                    not isinstance(tenant, str)
+                    or UUID(tenant).int == 0
+                    or str(UUID(tenant)) != tenant
+                ):
+                    raise ValueError("A registry service tenant must be an exact Login tenant UUID")
             roles = identity.get("roles")
             if (
                 not isinstance(roles, list)
@@ -905,7 +940,10 @@ class Settings(BaseSettings):
             )
         self.share_default_signed_ttl_seconds = max(60, int(self.share_default_signed_ttl_seconds))
         self.share_max_lifetime_days = max(1, int(self.share_max_lifetime_days))
-        if self.registry_default_share_lifetime_days is not None and self.registry_default_share_lifetime_days > self.share_max_lifetime_days:
+        if (
+            self.registry_default_share_lifetime_days is not None
+            and self.registry_default_share_lifetime_days > self.share_max_lifetime_days
+        ):
             raise ValueError("Registry default share lifetime exceeds configured maximum")
         self.cognito_allowed_email_domains = _normalize_email_domains(
             self.cognito_allowed_email_domains,
@@ -932,6 +970,21 @@ class Settings(BaseSettings):
             self.tapdb_config_path,
             field_name="tapdb_config_path",
         )
+        if self.dag_read_tapdb_config is not None:
+            if not self.dag_read_token_sha256:
+                raise ValueError("dag_read_tapdb_config requires a configured DAG reader")
+            self.dag_read_tapdb_config = _require_absolute_path(
+                self.dag_read_tapdb_config, field_name="dag_read_tapdb_config"
+            )
+            if any(
+                path and Path(path).resolve() == Path(self.dag_read_tapdb_config)
+                for path in (
+                    self.tapdb_config_path,
+                    self.owy_prefix_tapdb_config,
+                    self.pool_rule_evaluator_tapdb_config,
+                )
+            ):
+                raise ValueError("The DAG reader requires a dedicated read-only TapDB config")
         return self
 
     def api_tokens(self) -> set[str]:
@@ -948,7 +1001,10 @@ class Settings(BaseSettings):
             and not item.startswith(
                 (
                     "dewey_qeo_resolver_",
+                    "dewey_qeo_source_",
                     "dewey_dag_",
+                    "dewey_pool_index_",
+                    "dewey_owy_",
                 )
             )
         }
@@ -1063,7 +1119,6 @@ def load_settings(config_path: Path | None = None) -> Settings:
         "cognito_user_pool_id": "",
         "cognito_region": "us-west-2",
         "cognito_allowed_email_domains": list(DEFAULT_COGNITO_ALLOWED_EMAIL_DOMAINS),
-        "cognito_default_tenant_id": DEFAULT_COGNITO_DEFAULT_TENANT_ID,
         "cognito_auto_provision_allowed_domains": list(
             DEFAULT_COGNITO_AUTO_PROVISION_ALLOWED_DOMAINS
         ),
@@ -1086,25 +1141,27 @@ def load_settings(config_path: Path | None = None) -> Settings:
         if key.startswith("DEWEY_")
     }
     shared_auth_env = {
-        "auth_mode": _read_first_env("LSMC_AUTH_MODE"),
+        "auth_mode": _read_first_env("DAYLILY_AUTH_MODE"),
         "external_broker_service_id": _read_first_env(
-            "LSMC_AUTH_BROKER_SERVICE_ID",
-            "LSMC_AUTH_SERVICE_ID",
+            "DAYLILY_AUTH_BROKER_SERVICE_ID",
+            "DAYLILY_AUTH_SERVICE_ID",
         ),
-        "external_broker_login_url": _read_first_env("LSMC_AUTH_BROKER_LOGIN_URL"),
+        "external_broker_login_url": _read_first_env("DAYLILY_AUTH_BROKER_LOGIN_URL"),
         "external_broker_handoff_exchange_url": _read_first_env(
-            "LSMC_AUTH_BROKER_HANDOFF_EXCHANGE_URL"
+            "DAYLILY_AUTH_BROKER_HANDOFF_EXCHANGE_URL"
         ),
-        "external_broker_service_token": _read_first_env("LSMC_AUTH_BROKER_SERVICE_TOKEN"),
-        "external_broker_callback_url": _read_first_env("LSMC_AUTH_BROKER_CALLBACK_URL"),
-        "external_broker_logout_url": _read_first_env("LSMC_AUTH_BROKER_LOGOUT_URL"),
-        "external_broker_ca_bundle": _read_first_env("LSMC_AUTH_BROKER_CA_BUNDLE"),
+        "external_broker_service_token": _read_first_env("DAYLILY_AUTH_BROKER_SERVICE_TOKEN"),
+        "external_broker_callback_url": _read_first_env("DAYLILY_AUTH_BROKER_CALLBACK_URL"),
+        "external_broker_logout_url": _read_first_env("DAYLILY_AUTH_BROKER_LOGOUT_URL"),
+        "external_broker_ca_bundle": _read_first_env("DAYLILY_AUTH_BROKER_CA_BUNDLE"),
     }
     merged = {**seed}
     for key, default in yaml_only_defaults.items():
         merged[key] = seed.get(key, default)
     merged.update(env_override)
     merged.update({key: value for key, value in shared_auth_env.items() if value})
+    # The managed file alone selects a separate database login for DAG reads.
+    merged["dag_read_tapdb_config"] = raw.get("dag_read_tapdb_config")
     return Settings(**merged)
 
 

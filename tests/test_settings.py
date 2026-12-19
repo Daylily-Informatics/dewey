@@ -61,13 +61,12 @@ auth:
     redirect_uri: https://localhost:8914/auth/callback
     logout_url: https://localhost:8914/login
     allowed_email_domains:
-      - lsmc.com
-      - lsmc.bio
-      - lsmc.life
-      - daylilyinformatics.com
-    default_tenant_id: 00000000-0000-0000-0000-000000000000
+      - staff.example.invalid
+      - services.example.invalid
+      - science.example.invalid
+      - operator.example.invalid
     auto_provision_allowed_domains:
-      - lsmc.com
+      - staff.example.invalid
     group_role_map:
       platform-admin: ADMIN
       dewey-admin: ADMIN
@@ -79,16 +78,11 @@ deployment:
   is_production: false
 network:
   allowed_hosts:
-    - dewey.dev2.lsmc.life
+    - dewey.dev2.science.example.invalid
     - 54.218.100.68
 storage:
   managed_bucket: dewey-artifacts-staging
   managed_prefix: managed
-qeo:
-  ingest_url: https://qeo.example.com/api/v1/ingest/dewey-events
-  api_token: qeo-token
-  consumer_group: qeo.dewey
-  timeout_seconds: 12
 """,
         encoding="utf-8",
     )
@@ -101,13 +95,12 @@ qeo:
     assert loaded.cognito_redirect_uri == "https://localhost:8914/auth/callback"
     assert loaded.cognito_logout_url == "https://localhost:8914/login"
     assert loaded.cognito_allowed_email_domains == [
-        "lsmc.com",
-        "lsmc.bio",
-        "lsmc.life",
-        "daylilyinformatics.com",
+        "staff.example.invalid",
+        "services.example.invalid",
+        "science.example.invalid",
+        "operator.example.invalid",
     ]
-    assert loaded.cognito_default_tenant_id == "00000000-0000-0000-0000-000000000000"
-    assert loaded.cognito_auto_provision_allowed_domains == ["lsmc.com"]
+    assert loaded.cognito_auto_provision_allowed_domains == ["staff.example.invalid"]
     assert loaded.cognito_group_role_map == {
         "platform-admin": "ADMIN",
         "dewey-admin": "ADMIN",
@@ -119,13 +112,9 @@ qeo:
         "color": "#124e78",
         "is_production": False,
     }
-    assert loaded.network_allowed_hosts == ["dewey.dev2.lsmc.life", "54.218.100.68"]
+    assert loaded.network_allowed_hosts == ["dewey.dev2.science.example.invalid", "54.218.100.68"]
     assert loaded.managed_storage_bucket == "dewey-artifacts-staging"
     assert loaded.managed_storage_prefix == "managed"
-    assert loaded.qeo_ingest_url == "https://qeo.example.com/api/v1/ingest/dewey-events"
-    assert loaded.qeo_api_token == "qeo-token"
-    assert loaded.qeo_consumer_group == "qeo.dewey"
-    assert loaded.qeo_timeout_seconds == 12
     assert loaded.show_environment_chrome is True
 
 
@@ -172,16 +161,15 @@ def test_settings_defaults_include_cognito_domain_policy() -> None:
     )
 
     assert settings.cognito_allowed_email_domains == [
-        "lsmc.com",
-        "lsmc.bio",
-        "lsmc.life",
-        "daylilyinformatics.com",
+        "staff.example.invalid",
+        "services.example.invalid",
+        "science.example.invalid",
+        "operator.example.invalid",
     ]
-    assert settings.cognito_default_tenant_id == "00000000-0000-0000-0000-000000000000"
-    assert settings.cognito_auto_provision_allowed_domains == ["lsmc.com"]
-    assert settings.cognito_group_role_map["lsmc:global-admin"] == "ADMIN"
-    assert settings.cognito_group_role_map["lsmc:internal-user"] == "READ_WRITE"
-    assert settings.cognito_group_role_map["lsmc:dewey:admin"] == "ADMIN"
+    assert settings.cognito_auto_provision_allowed_domains == ["staff.example.invalid"]
+    assert settings.cognito_group_role_map["daylily:global-admin"] == "ADMIN"
+    assert settings.cognito_group_role_map["daylily:internal-user"] == "READ_WRITE"
+    assert settings.cognito_group_role_map["daylily:dewey:admin"] == "ADMIN"
 
 
 def test_settings_loads_external_broker_yaml(
@@ -200,11 +188,11 @@ auth:
   mode: external_broker
   external_broker:
     service_id: dewey
-    login_url: https://dev.login.lsmc.com/login
-    handoff_exchange_url: https://dev.login.lsmc.com/api/handoff/exchange
+    login_url: https://dev.login.staff.example.invalid/login
+    handoff_exchange_url: https://dev.login.staff.example.invalid/api/handoff/exchange
     service_token: dewey-service-token
-    callback_url: https://localhost:8914/auth/lsmc/callback
-    logout_url: https://dev.login.lsmc.com/logout
+    callback_url: https://localhost:8914/auth/daylily/callback
+    logout_url: https://dev.login.staff.example.invalid/logout
 database:
   backend: tapdb
 """,
@@ -216,14 +204,14 @@ database:
 
     assert loaded.auth_mode == "external_broker"
     assert loaded.external_broker_service_id == "dewey"
-    assert loaded.external_broker_login_url == "https://dev.login.lsmc.com/login"
+    assert loaded.external_broker_login_url == "https://dev.login.staff.example.invalid/login"
     assert (
         loaded.external_broker_handoff_exchange_url
-        == "https://dev.login.lsmc.com/api/handoff/exchange"
+        == "https://dev.login.staff.example.invalid/api/handoff/exchange"
     )
     assert loaded.external_broker_service_token == "dewey-service-token"
-    assert loaded.external_broker_callback_url == "https://localhost:8914/auth/lsmc/callback"
-    assert loaded.external_broker_logout_url == "https://dev.login.lsmc.com/logout"
+    assert loaded.external_broker_callback_url == "https://localhost:8914/auth/daylily/callback"
+    assert loaded.external_broker_logout_url == "https://dev.login.staff.example.invalid/logout"
 
 
 def test_settings_external_broker_mode_requires_explicit_urls() -> None:
@@ -237,19 +225,19 @@ def test_settings_reads_shared_external_broker_env(
     monkeypatch.setenv("DEWEY_DEPLOYMENT_CODE", "local")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     _write_explicit_config(tmp_path)
-    monkeypatch.setenv("LSMC_AUTH_MODE", "external_broker")
-    monkeypatch.setenv("LSMC_AUTH_BROKER_SERVICE_ID", "dewey")
-    monkeypatch.setenv("LSMC_AUTH_BROKER_LOGIN_URL", "https://dev.login.lsmc.com/login")
+    monkeypatch.setenv("DAYLILY_AUTH_MODE", "external_broker")
+    monkeypatch.setenv("DAYLILY_AUTH_BROKER_SERVICE_ID", "dewey")
+    monkeypatch.setenv("DAYLILY_AUTH_BROKER_LOGIN_URL", "https://dev.login.staff.example.invalid/login")
     monkeypatch.setenv(
-        "LSMC_AUTH_BROKER_HANDOFF_EXCHANGE_URL",
-        "https://dev.login.lsmc.com/api/handoff/exchange",
+        "DAYLILY_AUTH_BROKER_HANDOFF_EXCHANGE_URL",
+        "https://dev.login.staff.example.invalid/api/handoff/exchange",
     )
-    monkeypatch.setenv("LSMC_AUTH_BROKER_SERVICE_TOKEN", "dewey-service-token")
+    monkeypatch.setenv("DAYLILY_AUTH_BROKER_SERVICE_TOKEN", "dewey-service-token")
     monkeypatch.setenv(
-        "LSMC_AUTH_BROKER_CALLBACK_URL",
-        "https://localhost:8914/auth/lsmc/callback",
+        "DAYLILY_AUTH_BROKER_CALLBACK_URL",
+        "https://localhost:8914/auth/daylily/callback",
     )
-    monkeypatch.setenv("LSMC_AUTH_BROKER_LOGOUT_URL", "https://dev.login.lsmc.com/logout")
+    monkeypatch.setenv("DAYLILY_AUTH_BROKER_LOGOUT_URL", "https://dev.login.staff.example.invalid/logout")
     loaded = load_settings()
 
     assert loaded.auth_mode == "external_broker"
@@ -451,7 +439,6 @@ def test_effective_config_rows_redact_secret_values(tmp_path: Path) -> None:
         cognito_logout_url="https://localhost:8914/login",
         show_environment_chrome=False,
         aws_region="us-east-1",
-        qeo_api_token="qeo-secret-token",
     )
 
     rows = build_effective_config_rows(settings, config_path=tmp_path / "dewey.yaml")
@@ -461,7 +448,6 @@ def test_effective_config_rows_redact_secret_values(tmp_path: Path) -> None:
     assert row_map["auth.cognito.app_client_secret"] == "<redacted>"
     assert row_map["application.session_secret_key"] == "<redacted>"
     assert row_map["application.api_bearer_token"] == "<redacted>"
-    assert row_map["qeo.api_token"] == "<redacted>"
     assert row_map["aws.region"] == "us-east-1"
     assert row_map["auth.cognito.group_role_map.platform-admin"] == "ADMIN"
     assert row_map["config.file_path"] == str(tmp_path / "dewey.yaml")

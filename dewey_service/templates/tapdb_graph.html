@@ -1,12 +1,14 @@
 <!doctype html>
 {% from "_chrome.html" import environment_chrome, page_footer %}
-<html lang="en" data-lsmc-service="dewey" data-theme="dark">
+<html lang="en" data-daylily-service="dewey" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Dewey TapDB Object Graph</title>
     <link rel="stylesheet" href="{{ static_url('console.css') }}" />
-  </head>
+  <script src="{{ static_url('dayhoff_typography.js') }}"></script>
+  <script defer src="{{ static_url('account-typography.js') }}"></script>
+</head>
   <body>
     {{ environment_chrome(deployment, region, show_environment_chrome) }}
     <main>

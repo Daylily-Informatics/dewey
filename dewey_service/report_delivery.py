@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 _VERSION = "dewey-preview-1:"
 _BRIDGE = (Path(__file__).parent / "static" / "report-section-bridge.js").read_text()
 
 
 def preview_etag(value):
-    return 'W/"' + _VERSION + value.removeprefix('W/').strip('"') + '"'
+    return 'W/"' + _VERSION + value.removeprefix("W/").strip('"') + '"'
 
 
 def provider_validator(value):
@@ -38,5 +38,9 @@ def accepts_gzip(value):
 
 
 def section_bridge(etag, application_origin):
-    config = json.dumps({"etag": etag, "applicationOrigin": application_origin}).replace("<", "\\u003c")
-    return ("\n<script>" + _BRIDGE.replace("__DEWEY_SECTION_CONFIG__", config, 1) + "</script>\n").encode()
+    config = json.dumps({"etag": etag, "applicationOrigin": application_origin}).replace(
+        "<", "\\u003c"
+    )
+    return (
+        "\n<script>" + _BRIDGE.replace("__DEWEY_SECTION_CONFIG__", config, 1) + "</script>\n"
+    ).encode()

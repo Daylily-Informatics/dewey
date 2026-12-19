@@ -4,14 +4,6 @@ import re
 from collections.abc import Iterable
 from urllib.parse import urlsplit
 
-APPROVED_WEB_DOMAIN_SUFFIXES: tuple[str, ...] = (
-    "daylilyinformatics.com",
-    "dyly.bio",
-    "lsmc.com",
-    "lsmc.bio",
-    "lsmc.life",
-    "inflectionmedicine.com",
-)
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", "testserver"})
 
 
@@ -32,13 +24,12 @@ def _normalize_host(value: str) -> str:
     return host.rstrip(".").lower()
 
 
-def is_approved_domain(host: str) -> bool:
+def is_approved_domain(host: str, approved_suffixes: Iterable[str]) -> bool:
     normalized = _normalize_host(host)
     if not normalized:
         return False
     return any(
-        normalized == item or normalized.endswith(f".{item}")
-        for item in APPROVED_WEB_DOMAIN_SUFFIXES
+        normalized == item or normalized.endswith(f".{item}") for item in approved_suffixes
     )
 
 
@@ -85,6 +76,7 @@ def is_allowed_origin(
     *,
     allow_local: bool,
     additional_hosts: Iterable[str] | None = None,
+    approved_suffixes: Iterable[str] = (),
     excluded_host_suffix: str | None = None,
 ) -> bool:
     candidate = str(origin or "").strip()
@@ -104,18 +96,19 @@ def is_allowed_origin(
         return allow_local or _is_configured_host(host, additional_hosts)
     if _is_configured_host(host, additional_hosts):
         return parsed.scheme == "https"
-    return parsed.scheme == "https" and is_approved_domain(host)
+    return parsed.scheme == "https" and is_approved_domain(host, approved_suffixes)
 
 
 def build_trusted_hosts(
     *,
     allow_local: bool,
     additional_hosts: Iterable[str] | None = None,
+    approved_suffixes: Iterable[str] = (),
 ) -> list[str]:
     hosts: list[str] = []
     if allow_local:
         hosts.extend(sorted(_LOCAL_HOSTS))
-    for suffix in APPROVED_WEB_DOMAIN_SUFFIXES:
+    for suffix in approved_suffixes:
         hosts.append(suffix)
         hosts.append(f"*.{suffix}")
     for host in _trusted_host_entries(additional_hosts):
@@ -128,18 +121,21 @@ def build_allowed_origin_regex(
     *,
     allow_local: bool,
     additional_hosts: Iterable[str] | None = None,
+    approved_suffixes: Iterable[str] = (),
     excluded_host_suffix: str | None = None,
 ) -> str:
-    domain_expr = "|".join(re.escape(item) for item in APPROVED_WEB_DOMAIN_SUFFIXES)
-    patterns = [
-        rf"https://(?:[A-Za-z0-9-]+\.)*(?:{domain_expr})(?::\d+)?",
-    ]
+    domain_expr = "|".join(re.escape(item) for item in approved_suffixes)
+    patterns = []
+    if domain_expr:
+        patterns.append(rf"https://(?:[A-Za-z0-9-]+\.)*(?:{domain_expr})(?::\d+)?")
     if allow_local:
         patterns.append(r"https://(?:localhost|127\.0\.0\.1|testserver|\[::1\])(?::\d+)?")
     for host in _normalized_configured_hosts(additional_hosts):
         pattern = _origin_pattern_for_host(host, allow_http=is_local_host(host))
         if pattern:
             patterns.append(pattern)
+    if not patterns:
+        return r"(?!)"
     exclusion = ""
     if excluded_host_suffix:
         exclusion = (

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from daylily_tapdb import generic_instance, generic_instance_lineage
@@ -44,7 +45,8 @@ class _FakeInstance:
     polymorphic_discriminator: str = "data_instance"
     domain_code: str = "Z"
     issuer_app_code: str = "dewey"
-    tenant_id: None = None
+    tenant_id: str | None = None
+    euid_spec_version: str | None = None
     template_uid: int = 0
     bstatus: str = "active"
     record_revision: int = 1
@@ -77,7 +79,8 @@ class _FakeLineage:
     parent_instance: _FakeInstance | None = None
     domain_code: str = "Z"
     issuer_app_code: str = "dewey"
-    tenant_id: None = None
+    tenant_id: str | None = None
+    euid_spec_version: str | None = None
     bstatus: str = "active"
     record_revision: int = 1
     child_instance: _FakeInstance | None = None
@@ -128,6 +131,10 @@ class _FakeReferenceQuery:
             return all(children) if expression.operator is operators.and_ else any(children)
         if isinstance(expression, FunctionElement):
             args = [value(child, row) for child in expression.clauses]
+            if expression.name == "coalesce":
+                return next((item for item in args if item is not None), None)
+            if expression.name == "lower":
+                return args[0].lower() if args[0] is not None else None
             if expression.name == "length":
                 assert len(args) == 1 and isinstance(args[0], str)
                 return len(args[0])
@@ -150,7 +157,7 @@ class _FakeReferenceQuery:
             left, right = value(expression.left, row), value(expression.right, row)
             if operator in (operators.eq, operators.is_):
                 return left == right
-            if operator in (operators.ne, operators.is_not):
+            if operator in (operators.ne, operators.is_not, operators.is_distinct_from):
                 return left != right
             if operator is operators.in_op:
                 return left in right
@@ -180,7 +187,12 @@ class _FakeReferenceQuery:
         rows = self.rows
         for expression in expressions:
             rows = [row for row in rows if self._value(expression, row)]
-        return _FakeReferenceQuery(rows, self.backend)
+        query = _FakeReferenceQuery(rows, self.backend)
+        query.entities = self.entities
+        return query
+
+    def __iter__(self):
+        return iter(self.all())
 
     def join(self, *args):
         return self
@@ -257,6 +269,7 @@ class _InMemoryBackend:
         self.commits = []
         self.native_assertions = {}
         self.next_uid = 1
+        self.tenant_id = None
         self.next_by_prefix = {
             ANOMALY_TEMPLATE: 1,
             ARTIFACT_TEMPLATE: 1,
@@ -311,6 +324,48 @@ class _InMemoryBackend:
         assert model is generic_instance or model is generic_instance.uid
         return _FakeReferenceQuery([row for rows in self.instances.values() for row in rows], self)
 
+    def scalars(self, statement):
+        """Project the child UID or joined child EUID of matching registration edges."""
+        (column,) = statement.selected_columns
+        assert column.shares_lineage(
+            generic_instance_lineage.child_instance_uid
+        ) or column.shares_lineage(generic_instance.euid)
+        query = self.query(generic_instance_lineage).filter(statement.whereclause)
+        return _FakeReferenceQuery([query._value(column, edge) for edge in query.all()], self)
+
+    def _template_query(self, session, *, template_code, batch_ancestors=False):
+        assert session is self
+        assert template_code in self._templates
+        return _FakeReferenceQuery(
+            [row for row in self.instances.get(template_code, []) if not row.is_deleted], self
+        )
+
+    def add_artifact_hierarchy(self, session, pairs):
+        from dewey_service.services.artifacts import ARTIFACT_HIERARCHY_RELATIONSHIP
+
+        for parent, child in pairs:
+            source = self.find_by_euid(session, template_code=ARTIFACT_TEMPLATE, euid=parent)
+            target = self.find_by_euid(session, template_code=ARTIFACT_TEMPLATE, euid=child)
+            assert source is not None and target is not None
+            self.create_lineage(
+                session,
+                parent=source,
+                child=target,
+                relationship_type=ARTIFACT_HIERARCHY_RELATIONSHIP,
+            )
+
+    def populate_new_artifact_set(self, session, artifact_set, member_euids):
+        for key in dict.fromkeys(member_euids):
+            child = self.find_by_euid(session, template_code=ARTIFACT_TEMPLATE, euid=key)
+            assert child is not None
+            self.create_lineage(
+                session, parent=artifact_set, child=child, relationship_type="artifact_set_member"
+            )
+
+    def lock_external_keys(self, session, *, operation, keys):
+        for key in sorted(set(keys)):
+            self.lock_external_key(session, operation=operation, key=key)
+
     def ensure_templates(self, session, template_codes=TEMPLATE_DEFINITIONS) -> None:
         _ = session
         assert all(code in self._templates for code in template_codes)
@@ -320,12 +375,23 @@ class _InMemoryBackend:
         self.external_locks.append((operation, key))
 
     def execute(self, statement, parameters):
+        if str(statement).startswith("SELECT pg_advisory_xact_lock(k) FROM "):
+            assert set(parameters) == {"keys"} and all(
+                type(key) is int for key in parameters["keys"]
+            )
+            self.coordinate_locks.extend(parameters["keys"])
+            return
         assert str(statement) == "SELECT pg_advisory_xact_lock(:key)"
         assert set(parameters) == {"key"} and type(parameters["key"]) is int
         self.coordinate_locks.append(parameters["key"])
 
-    def _allocate_instance(self, *, session, template_code, name, properties, create_children):
-        assert session is self and properties == {} and create_children is False
+    _allocation_properties = staticmethod(TapDBBackend._allocation_properties)
+
+    def _allocate_instance(
+        self, *, session, template_code, name, properties, create_children, tenant_id
+    ):
+        assert session is self and create_children is False
+        assert set(properties) <= {"storage_kind"}
         prefix = self.prefixes[template_code]
         seq = self.next_by_prefix[template_code]
         self.next_by_prefix[template_code] += 1
@@ -334,7 +400,8 @@ class _InMemoryBackend:
             euid=f"{prefix}-{seq:06d}",
             template_code=template_code,
             name=name,
-            json_addl={"properties": {}, "action_groups": {}, "audit_log": []},
+            tenant_id=tenant_id if tenant_id else self.tenant_id,
+            json_addl={"properties": properties, "action_groups": {}, "audit_log": []},
             template_uid=self._templates[template_code].uid,
         )
         self.next_uid += 1
@@ -374,11 +441,26 @@ class _InMemoryBackend:
                 return instance
         return None
 
-    def list_by_template(self, session, *, template_code: str, limit: int = 200):
-        _ = session
-        rows = [row for row in self.instances.get(template_code, []) if not row.is_deleted]
-        rows.sort(key=lambda row: row.created_dt, reverse=True)
-        return rows[:limit]
+    list_by_template = TapDBBackend.list_by_template
+
+    @staticmethod
+    def _new_lineage(parent, child, relationship_type):
+        return _FakeLineage(
+            parent_uid=parent.uid,
+            child_uid=child.uid,
+            relationship_type=relationship_type,
+            parent_instance=parent,
+            child_instance=child,
+        )
+
+    def add_all(self, edges):
+        for edge in edges:
+            assert isinstance(edge, _FakeLineage)
+            edge.uid = len(self.lineages) + 1
+            self.lineages.append(edge)
+
+    def flush(self):
+        """In-memory edges already have their identities after add_all."""
 
     def create_lineage(
         self,
@@ -399,15 +481,8 @@ class _InMemoryBackend:
                 and not lineage.is_deleted
             ):
                 return lineage
-        lineage = _FakeLineage(
-            parent_uid=parent.uid,
-            child_uid=child.uid,
-            relationship_type=relationship_type,
-            uid=len(self.lineages) + 1,
-            parent_instance=parent,
-            child_instance=child,
-        )
-        self.lineages.append(lineage)
+        lineage = self._new_lineage(parent, child, relationship_type)
+        self.add_all([lineage])
         return lineage
 
     def delete_lineage(
@@ -482,7 +557,7 @@ class _FakeStorageClient:
         self.objects: dict[tuple[str, str], StorageObject] = {}
         self.object_bodies: dict[tuple[str, str], bytes] = {}
         self.tags: dict[tuple[str, str], dict[str, str]] = {}
-        self.retentions: dict[tuple[str, str], dict[str, str]] = {}
+        self.retentions: dict[tuple[str, str, str], dict[str, str]] = {}
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def seed_object(
@@ -508,6 +583,17 @@ class _FakeStorageClient:
         )
         self.objects[(bucket, key)] = obj
         return obj
+
+    def object_response(self, *, bucket, key, head, version_id, request_payer):
+        from io import BytesIO
+
+        obj = self.objects.get((bucket, key))
+        if obj is None or (version_id is not None and obj.version_id != version_id):
+            raise StorageObjectNotFoundError(f"{bucket}/{key}")
+        result = {"ETag": obj.etag, "VersionId": obj.version_id, "ContentLength": obj.size}
+        if not head:
+            result["Body"] = BytesIO(self.object_bodies[(bucket, key)])
+        return result
 
     def head_object(
         self,
@@ -542,7 +628,7 @@ class _FakeStorageClient:
             size=source.size or 0,
             content_type=source.content_type,
             storage_class=source.storage_class,
-            version_id=source.version_id,
+            version_id=str(uuid4()),
             sha256=source.sha256,
         )
 
@@ -558,6 +644,7 @@ class _FakeStorageClient:
             bucket=bucket,
             key=key,
             size=len(body),
+            version_id=str(uuid4()),
             content_type=content_type,
             storage_class="STANDARD",
         )
@@ -655,9 +742,11 @@ class _FakeStorageClient:
         merged.update(tags)
         self.tags[(bucket, key)] = merged
 
-    def set_retention(self, *, bucket: str, key: str, mode: str, retain_until: datetime) -> None:
-        self.head_object(bucket=bucket, key=key)
-        self.retentions[(bucket, key)] = {
+    def set_retention(
+        self, *, bucket: str, key: str, mode: str, retain_until: datetime, version_id: str
+    ) -> None:
+        assert version_id and self.head_object(bucket=bucket, key=key).version_id == version_id
+        self.retentions[(bucket, key, version_id)] = {
             "mode": mode,
             "retain_until": retain_until.isoformat(),
         }
@@ -751,6 +840,9 @@ def storage() -> _FakeStorageClient:
 
 @pytest.fixture
 def service(backend: _InMemoryBackend, storage: _FakeStorageClient, monkeypatch) -> DeweyService:
+    # The in-memory session has no OCR worker queue or SQL engine.
+    monkeypatch.setattr("dewey_service.atlas_scan_ocr.drain", lambda service, settings: None)
+
     class NativeReferenceRecorder:
         def __init__(self, session):
             assert session is backend
@@ -782,9 +874,6 @@ def service(backend: _InMemoryBackend, storage: _FakeStorageClient, monkeypatch)
         literature_adapter=_FakeLiteratureAdapter(),
         literature_allowed_domains={"europepmc.org", "ncbi.nlm.nih.gov"},
         literature_request_timeout_seconds=5,
-        qeo_ingest_url="https://qeo.test/api/v1/ingest/dewey-events",
-        qeo_api_token="qeo-token",
-        qeo_consumer_group="qeo.test",
     )
     actor = Principal(
         subject="fixture-service-operator",

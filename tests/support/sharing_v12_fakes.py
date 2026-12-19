@@ -13,7 +13,11 @@ from dewey_service.share_context import share_context_context
 from dewey_service.tapdb_backend import TapDBBackend
 
 OWNER = Principal(
-    subject="fixture-owner", email="owner@example.test", roles=("ADMIN",), email_verified=True
+    subject="fixture-owner",
+    email="sharing-fixture-owner@staff.example.invalid",
+    internal=True,
+    roles=("ADMIN",),
+    email_verified=True,
 )
 READER = Principal(
     subject="fixture-reader",
@@ -40,6 +44,8 @@ def row(kind, label, **payload):
     return SimpleNamespace(
         type=kind,
         euid=label,
+        tenant_id=None,
+        euid_spec_version=None,
         uid=label,
         name=label,
         domain_code="fixture",
@@ -131,6 +137,8 @@ class Harness:
         backend.claim_global_instance = self.claim
         backend.ensure_templates = lambda *args, **kwargs: None
         service = self.service = object.__new__(DeweyService)
+        service.managed_storage_bucket = "fixture-managed"
+        service.managed_storage_prefix = "artifacts"
         service.backend = backend
         service.share_max_lifetime_days = 365
         service.requester_pays_buckets = set()
@@ -162,10 +170,11 @@ class Harness:
         self.rows.append(instance)
         return instance
 
-    def create(self, *, session, template_code, name, properties, create_children):
+    def create(self, *, session, template_code, name, properties, create_children, tenant_id):
         assert session is self.session and properties == {} and create_children is False
         instance = row(template_code.split("/")[1], f"fixture-created-{len(self.rows)}")
         instance.name = name
+        instance.tenant_id = tenant_id
         instance.json_addl = {
             "properties": {"factory": "fresh"},
             "action_groups": {},

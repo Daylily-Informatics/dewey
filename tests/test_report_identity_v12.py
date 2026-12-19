@@ -49,7 +49,7 @@ def test_report_asset_refreshes_external_guest_identity(monkeypatch):
         }
 
     monkeypatch.setattr(recipient_identity, "verify_recipient_binding", verify)
-    settings = SimpleNamespace(cognito_group_role_map={}, registry_internal_domains={"lsmc.bio"})
+    settings = SimpleNamespace(cognito_group_role_map={}, registry_internal_domains={"services.example.invalid"})
     current = binding_principal({"principal": asdict(actor)}, settings)
     assert current.email_verified and current.recipient_only and not current.internal
     assert current.roles == ("READ_ONLY",)

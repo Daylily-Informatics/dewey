@@ -295,6 +295,28 @@ def test_s3_storage_client_browse_prefix_returns_prefixes_objects_and_pagination
     ) in backend.calls
 
 
+def test_session_record_denies_public_read_copy_and_scoped_share_overrides() -> None:
+    backend = _FakeS3Backend()
+    storage = _client(backend)
+    storage.private_session_record_location = ("bucket", "artifacts/atlas-session-records/")
+    key = "artifacts/atlas-session-records/file/original.pdf"
+    with pytest.raises(storage_mod.StoragePermissionError):
+        storage.generate_presigned_get_url(bucket="bucket", key=key, expires_in=60)
+    with pytest.raises(storage_mod.StoragePermissionError):
+        storage.copy_object(
+            source_bucket="bucket",
+            source_key=key,
+            dest_bucket="another",
+            dest_key="copy.pdf",
+        )
+    with (
+        storage_mod.storage_authorization_context(lambda *a, **kw: None),
+        pytest.raises(storage_mod.StoragePermissionError),
+    ):
+        storage.head_object(bucket="bucket", key=key)
+    assert backend.calls == []
+
+
 def test_s3_storage_client_write_tag_retention_and_presign_paths() -> None:
     backend = _FakeS3Backend()
     backend.tagging_response = {
@@ -337,6 +359,7 @@ def test_s3_storage_client_write_tag_retention_and_presign_paths() -> None:
         bucket="dest-bucket",
         key="dest-key",
         mode=" governance ",
+        version_id="ver-2",
         retain_until=retain_until,
     )
     get_url = client.generate_presigned_get_url(
@@ -397,6 +420,7 @@ def test_s3_storage_client_write_tag_retention_and_presign_paths() -> None:
         {
             "Bucket": "dest-bucket",
             "Key": "dest-key",
+            "VersionId": "ver-2",
             "Retention": {"Mode": "GOVERNANCE", "RetainUntilDate": retain_until},
         },
     ) in backend.calls
@@ -490,6 +514,7 @@ def test_s3_storage_client_write_tag_retention_and_presign_paths() -> None:
                 bucket="b",
                 key="k",
                 mode="governance",
+                version_id="ver-2",
                 retain_until=datetime(2026, 4, 5, tzinfo=timezone.utc),
             ),
             "AccessDenied",

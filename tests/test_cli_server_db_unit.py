@@ -30,7 +30,7 @@ def _proc(returncode: int = 0, stdout: str = "", stderr: str = "") -> SimpleName
 
 
 def test_server_state_and_path_helpers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    ctx = SimpleNamespace(xdg_paths=SimpleNamespace(state=tmp_path))
+    ctx = SimpleNamespace(settings=SimpleNamespace(xdg_paths=SimpleNamespace(state=tmp_path)))
     monkeypatch.setattr("cli_core_yo.runtime.get_context", lambda: ctx)
 
     assert server_cli._state_dir() == tmp_path

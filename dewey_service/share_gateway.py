@@ -205,6 +205,16 @@ class AuditedObjectResponse(StreamingResponse):
                     share_context_context(self.context),
                     authenticated_user_email_context(self.actor.email),
                 ):
+                    if self.receipt.get("file_admission"):
+                        from dewey_service.grant_admissions import finish_file
+
+                        await run_in_threadpool(
+                            finish_file,
+                            self.service,
+                            *self.receipt["file_admission"],
+                            self.bytes_served,
+                            success,
+                        )
                     self.service.append_share_event(
                         self.receipt["share_euid"],
                         event_type=event,
@@ -212,6 +222,7 @@ class AuditedObjectResponse(StreamingResponse):
                         grant_euid=self.receipt["grant_euid"],
                         target_euid=self.receipt["target_euid"],
                         details={
+                            "bucket": self.receipt["bucket"],
                             "server_bytes_sent": self.bytes_served,
                             "download_completion_observed": False,
                             "response_completion_observed": self.completed,
@@ -225,6 +236,8 @@ class AuditedObjectResponse(StreamingResponse):
                             "policy_revision": self.receipt["policy_revision"],
                             "method": self.method,
                             "status_code": self.status_code,
+                            "read_mode": self.receipt.get("read_mode"),
+                            "change_status": self.receipt.get("change_status"),
                             "inline_report": self.receipt.get("inline_report", False),
                             "location_revision": self.receipt.get("location_revision"),
                         },
@@ -242,10 +255,13 @@ def object_delivery(
     extra_headers: dict | None = None,
     reservation=None,
     preview=False,
+    preview_context=None,
 ):
     context = require_share_context()
     actor = principal()
     release = reservation
+    origin_operations = []
+    started_event = False
     body = None
     try:
         if release is None:
@@ -279,6 +295,7 @@ def object_delivery(
         unmodified = _date(request.headers.get("if-unmodified-since")) if not if_match else None
         with storage_authorization_context(exact_read_authorizer(receipt)):
             if range_value and request.headers.get("if-range"):
+                origin_operations.append("HeadObject")
                 head = storage.object_response(
                     bucket=receipt["bucket"],
                     key=receipt["key"],
@@ -309,6 +326,7 @@ def object_delivery(
                 if not head.get("ETag"):
                     raise HTTPException(503, "S3 did not supply a validator for the resumed object")
                 if_match = head["ETag"]
+            origin_operations.append("HeadObject" if request.method == "HEAD" else "GetObject")
             metadata = storage.object_response(
                 bucket=receipt["bucket"],
                 key=receipt["key"],
@@ -322,8 +340,12 @@ def object_delivery(
                 request_payer=request_payer,
             )
         body = metadata.get("Body")
+        from dewey_service.file_versions import gateway_read_metadata
+
+        read_decision = gateway_read_metadata(receipt, metadata)
         receipt = {
             **receipt,
+            **read_decision,
             "version_id": metadata.get("VersionId") or receipt.get("version_id"),
             "inline_report": inline,
         }
@@ -337,6 +359,10 @@ def object_delivery(
             "Content-Type": metadata.get("ContentType") or "application/octet-stream",
             "Content-Length": str(metadata["ContentLength"]),
         }
+        if "read_mode" in read_decision:
+            headers["X-Dewey-Read-Mode"] = read_decision["read_mode"]
+        if "change_status" in read_decision:
+            headers["X-Dewey-Change-Status"] = read_decision["change_status"]
         if not inline:
             headers["Content-Disposition"] = (
                 f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}"
@@ -363,9 +389,12 @@ def object_delivery(
             # preview is streamed with weak validators because its bytes differ.
             headers.pop("Accept-Ranges", None)
             if media == "text/html" and metadata.get("ETag"):
-                suffix = section_bridge(headers["ETag"], request.app.state.settings.share_application_origin)
+                suffix = section_bridge(
+                    headers["ETag"], request.app.state.settings.share_application_origin
+                )
             gzip_body = accepts_gzip(request.headers.get("accept-encoding", "")) and (
-                media.startswith("text/") or media in {"application/javascript", "application/json", "image/svg+xml"}
+                media.startswith("text/")
+                or media in {"application/javascript", "application/json", "image/svg+xml"}
             )
             if suffix or gzip_body:
                 headers.pop("Content-Length", None)
@@ -379,6 +408,9 @@ def object_delivery(
             grant_euid=receipt["grant_euid"],
             target_euid=receipt["target_euid"],
             details={
+                "bucket": receipt["bucket"],
+                "origin_operations": origin_operations,
+                **read_decision,
                 "key": receipt["key"],
                 "version_id": receipt.get("version_id"),
                 "etag": metadata.get("ETag"),
@@ -389,7 +421,8 @@ def object_delivery(
                 "inline_report": inline,
             },
         )
-        return AuditedObjectResponse(
+        started_event = True
+        response = AuditedObjectResponse(
             body=body,
             metadata=metadata,
             headers=headers,
@@ -403,6 +436,74 @@ def object_delivery(
             gzip_body=gzip_body,
             suffix=suffix,
         )
+        if request.method == "GET":
+            from hashlib import sha256
+
+            from dewey_service.grant_admissions import admit
+            from dewey_service.preview_sessions import operation_row
+
+            content_range = metadata.get("ContentRange")
+            start, size = 0, int(metadata["ContentLength"])
+            if content_range:
+                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
+                if not match:
+                    raise HTTPException(502, "Invalid storage content range")
+                start, size = int(match[1]), int(match[3])
+            cookie = "dewey_resume_" + sha256(request.url.path.encode()).hexdigest()[:20]
+            identity = [
+                receipt["bucket"],
+                receipt["key"],
+                receipt.get("version_id"),
+                metadata.get("ETag"),
+            ]
+            with service.backend.session_scope(commit=True) as session:
+                share = service._canonical_share(session, receipt["share_euid"], lock=True)
+                ctx = (
+                    operation_row(service, session, preview_context, lock=True) if preview else None
+                )
+                eligible = receipt["eligible_grants"]
+                if share.json_addl["policy_revision"] != receipt["policy_revision"]:
+                    raise HTTPException(409, "Share changed during delivery setup")
+                if ctx is None or not ctx.json_addl.get("delivery_admitted"):
+                    target = next(
+                        t
+                        for t in service._share_members(session, share)
+                        if t.euid == receipt["target_euid"]
+                    )
+                    continuation = None
+                    if not preview and content_range:
+                        continuation = request.headers.get("X-Dewey-Resume") or request.cookies.get(
+                            cookie
+                        )
+                    admission, admitted_grant = admit(
+                        service,
+                        session,
+                        share.euid,
+                        receipt["policy_revision"],
+                        eligible,
+                        "report" if preview else "file",
+                        target=target,
+                        file_identity=identity,
+                        continuation=continuation,
+                        start=start,
+                    )
+                    response.receipt["grant_euid"] = admitted_grant
+                    if ctx is not None:
+                        service.backend.update_instance_json(
+                            session, ctx, {"delivery_admitted": True}
+                        )
+                    else:
+                        response.receipt["file_admission"] = (admission, start, size)
+                        response.headers["X-Dewey-Resume"] = admission
+                        response.set_cookie(
+                            cookie,
+                            admission,
+                            secure=True,
+                            httponly=True,
+                            samesite="strict",
+                            path=request.url.path,
+                        )
+        return response
     except Exception as exc:
         close_failed = False
         try:
@@ -423,10 +524,18 @@ def object_delivery(
             if isinstance(exc, StoragePermissionError)
             else 502
         )
+        if started_event and isinstance(exc, HTTPException) and status == 403:
+            # The final grant admission denied this request after setup. Its
+            # transaction has rolled back. Persist the decision separately.
+            event, decision = "authorization", "deny"
+        elif status == 304:
+            event, decision = "gateway_condition_result", "not_modified"
+        else:
+            event, decision = "gateway_setup_failed", "failed"
         service.append_share_event(
             receipt["share_euid"],
-            event_type="gateway_condition_result" if status == 304 else "gateway_setup_failed",
-            decision="not_modified" if status == 304 else "failed",
+            event_type=event,
+            decision=decision,
             grant_euid=receipt["grant_euid"],
             target_euid=receipt["target_euid"],
             details={
@@ -435,10 +544,20 @@ def object_delivery(
                 "status_code": status,
                 "method": request.method,
                 "server_bytes_sent": 0,
+                "bucket": receipt["bucket"],
+                "origin_operations": [] if started_event else origin_operations,
+                **({"read_mode": receipt["read_mode"]} if receipt.get("read_mode") else {}),
+                **(
+                    {"change_status": receipt.get("change_status", "unknown")}
+                    if receipt.get("read_mode") == "warn"
+                    else {}
+                ),
                 "outcome": "close_failure"
                 if close_failed
                 else "not_modified"
                 if status == 304
+                else "denied"
+                if decision == "deny"
                 else "setup_failed",
                 "policy_revision": receipt["policy_revision"],
             },

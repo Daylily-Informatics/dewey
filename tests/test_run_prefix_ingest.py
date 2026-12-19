@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-from urllib.parse import parse_qs, urlparse
-
 import pytest
 
 from dewey_service.service import DeweyService
@@ -10,53 +7,38 @@ from tests.support.service_fakes import _FakeStorageClient
 
 
 def _login_user(monkeypatch, client) -> None:
-    monkeypatch.setattr(
-        "daylily_auth_cognito.browser.session.exchange_authorization_code_async",
-        lambda **kwargs: asyncio.sleep(0, result={"id_token": "header.payload.sig"}),
+    from tests.support.auth_flow import complete_direct
+
+    callback = complete_direct(
+        monkeypatch, client, "owner@staff.example.invalid", "sub-johnm", "Fixture Operator", ["dewey-readwrite"]
     )
-    monkeypatch.setattr(
-        "dewey_service.auth.decode_jwt_claims_noverify",
-        lambda token: {
-            "email": "johnm@lsmc.com",
-            "sub": "sub-johnm",
-            "name": "John Major",
-            "cognito:groups": ["dewey-readwrite"],
-        },
-    )
-    login = client.get("/auth/login", follow_redirects=False)
-    state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
-    callback = client.get(
-        "/auth/callback",
-        params={"code": "code-1", "state": state},
-        follow_redirects=False,
-    )
-    assert callback.status_code == 302
+    assert callback.status_code == 303
 
 
 def test_service_import_run_prefix_creates_hierarchy_and_freeze_behavior(
     service: DeweyService,
     storage: _FakeStorageClient,
 ) -> None:
-    root_uri = "s3://bucket-9/basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/"
+    root_uri = "s3://bucket-9/basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/"
     sample_a = "504352-UGAv3-1527-CAACGATATGTGAT"
     sample_b = "504352-UGAv3-1528-CGATACGATATGTGAT"
     for key in [
-        f"basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/{sample_a}/{sample_a}.cram",
-        f"basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/{sample_a}/{sample_a}.cram.crai",
-        f"basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/{sample_a}/{sample_a}.json",
-        f"basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/{sample_a}/{sample_a}.csv",
-        f"basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/{sample_a}/{sample_a}.h5",
-        f"basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/{sample_b}/{sample_b}_unmatched.cram",
-        f"basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/{sample_b}/{sample_b}_unmatched.cram.crai",
-        f"basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/{sample_b}/{sample_b}_unmatched.json",
-        f"basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/{sample_b}/{sample_b}_unmatched.csv",
+        f"basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/{sample_a}/{sample_a}.cram",
+        f"basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/{sample_a}/{sample_a}.cram.crai",
+        f"basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/{sample_a}/{sample_a}.json",
+        f"basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/{sample_a}/{sample_a}.csv",
+        f"basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/{sample_a}/{sample_a}.h5",
+        f"basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/{sample_b}/{sample_b}_unmatched.cram",
+        f"basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/{sample_b}/{sample_b}_unmatched.cram.crai",
+        f"basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/{sample_b}/{sample_b}_unmatched.json",
+        f"basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/{sample_b}/{sample_b}_unmatched.csv",
     ]:
         storage.seed_object(bucket="bucket-9", key=key, size=1024)
 
     status_code, payload = service.import_run_prefix(
         root_uri=root_uri,
         platform="ultima",
-        owner_email="johnm@lsmc.com",
+        owner_email="owner@staff.example.invalid",
         idempotency_key="idem-run-prefix-live",
     )
 
@@ -65,7 +47,7 @@ def test_service_import_run_prefix_creates_hierarchy_and_freeze_behavior(
     assert run_artifact["storage_kind"] == "prefix"
     assert run_artifact["node_kind"] == "folder"
     assert run_artifact["metadata"]["run_id"] == "RUN504352"
-    assert run_artifact["metadata"]["owner_email"] == "johnm@lsmc.com"
+    assert run_artifact["metadata"]["owner_email"] == "owner@staff.example.invalid"
 
     run_children = service.list_artifact_children(artifact_euid=run_artifact["artifact_euid"])
     assert {item["original_filename"] for item in run_children} == {sample_a, sample_b}
@@ -103,7 +85,7 @@ def test_service_import_run_prefix_creates_hierarchy_and_freeze_behavior(
     freeze_code, freeze_payload = service.import_run_prefix(
         root_uri=root_uri,
         platform="ultima",
-        owner_email="johnm@lsmc.com",
+        owner_email="owner@staff.example.invalid",
         finalize=True,
         idempotency_key="idem-run-prefix-freeze",
     )
@@ -113,7 +95,7 @@ def test_service_import_run_prefix_creates_hierarchy_and_freeze_behavior(
     storage.seed_object(
         bucket="bucket-9",
         key=(
-            "basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/"
+            "basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/"
             "504352-UGAv3-1529-ATGCATGCATGCATGC/"
             "504352-UGAv3-1529-ATGCATGCATGCATGC.cram"
         ),
@@ -122,7 +104,7 @@ def test_service_import_run_prefix_creates_hierarchy_and_freeze_behavior(
     frozen_code, frozen_payload = service.import_run_prefix(
         root_uri=root_uri,
         platform="ultima",
-        owner_email="johnm@lsmc.com",
+        owner_email="owner@staff.example.invalid",
         idempotency_key="idem-run-prefix-frozen-rerun",
     )
     assert frozen_code == 200
@@ -138,9 +120,9 @@ def test_run_prefix_api_routes_support_bearer_and_session_auth(monkeypatch, clie
             "Idempotency-Key": "idem-api-run-prefix-bearer",
         },
         json={
-            "root_uri": "s3://bucket-1/basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/",
+            "root_uri": "s3://bucket-1/basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/",
             "platform": "ultima",
-            "owner_email": "johnm@lsmc.com",
+            "owner_email": "owner@staff.example.invalid",
             "run_id": "RUN504352",
         },
     )
@@ -178,9 +160,9 @@ def test_run_prefix_api_routes_support_bearer_and_session_auth(monkeypatch, clie
         "/api/v1/artifacts/import-run-prefix",
         headers={"Idempotency-Key": "idem-api-run-prefix-session"},
         json={
-            "root_uri": "s3://bucket-2/basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/",
+            "root_uri": "s3://bucket-2/basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/",
             "platform": "ultima",
-            "owner_email": "johnm@lsmc.com",
+            "owner_email": "owner@staff.example.invalid",
             "run_id": "RUN504352",
             "finalize": True,
         },
@@ -195,9 +177,9 @@ def test_run_prefix_ui_flow_renders_hierarchy_detail(monkeypatch, client, fake_s
     intake = client.post(
         "/artifacts/import-run-prefix",
         data={
-            "root_uri": "s3://bucket-3/basecalls/lsmc/ssf-hq/RUN504352/2026/504352-20260404_1215/",
+            "root_uri": "s3://bucket-3/basecalls/daylily/example-site/RUN504352/2026/504352-20260404_1215/",
             "platform": "ultima",
-            "owner_email": "johnm@lsmc.com",
+            "owner_email": "owner@staff.example.invalid",
             "run_id": "RUN504352",
             "finalize": "no",
         },

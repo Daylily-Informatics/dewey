@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from dewey_service import owy_prefix_auth
 from dewey_service.integrations.tapdb_external_references import (
     attach_external_relation,
     build_external_target,
@@ -152,8 +153,6 @@ class ExternalObjectServiceMixin:
                 name=relation_identity,
                 json_addl={
                     "target_type": artifact_instance.type,
-                    "target_euid": artifact_instance.euid,
-                    "external_object_euid": external_object.euid,
                     "relation_type": relation_type,
                     "metadata": {},
                     "relation_identity_key": relation_identity,
@@ -238,6 +237,9 @@ class ExternalObjectServiceMixin:
             external_system=payload["external_system"],
             external_object_type=payload["external_object_type"],
         )
+        scope = owy_prefix_auth.active_scope()
+        if scope is not None:
+            payload["owy_producer_subject"] = scope.subject
         fingerprint = self._fingerprint(payload)
         identity_key = (
             f"{payload['external_system']}:"
@@ -246,6 +248,7 @@ class ExternalObjectServiceMixin:
         )
 
         with self.backend.session_scope(commit=True) as session:
+            owy_prefix_auth.require_transferred_revision(self, session, payload["metadata"])
             replay = self._idempotency_replay(
                 session,
                 operation="external_object.create",
@@ -253,6 +256,13 @@ class ExternalObjectServiceMixin:
                 fingerprint=fingerprint,
             )
             if replay is not None:
+                if scope is not None:
+                    bound = self.backend.find_by_euid(
+                        session,
+                        template_code=EXTERNAL_OBJECT_TEMPLATE,
+                        euid=replay.response["external_object_euid"],
+                    )
+                    owy_prefix_auth.require_bound_run(bound, payload["metadata"])
                 return replay.status_code, replay.response
 
             existing = self.backend.find_by_json_field(
@@ -262,6 +272,7 @@ class ExternalObjectServiceMixin:
                 value=identity_key,
             )
             if existing is not None:
+                owy_prefix_auth.require_bound_run(existing, payload["metadata"])
                 if build_external_target(existing.json_addl) != requested_target:
                     raise DeweyConflictError("External identity has a different target contract")
                 body = self._external_object_response(existing)
@@ -322,6 +333,9 @@ class ExternalObjectServiceMixin:
         if not payload["external_object_euid"]:
             raise ValueError("external_object_euid is required")
 
+        scope = owy_prefix_auth.active_scope()
+        if scope is not None:
+            payload["owy_producer_subject"] = scope.subject
         fingerprint = self._fingerprint(payload)
 
         with self.backend.session_scope(commit=True) as session:
@@ -332,6 +346,10 @@ class ExternalObjectServiceMixin:
             )
             if external_object is None:
                 raise DeweyNotFoundError("External object not found")
+            owy_prefix_auth.require_bound_run(external_object, payload["metadata"])
+            owy_prefix_auth.require_transferred_revision(
+                self, session, payload["metadata"], target_euid=payload["target_euid"]
+            )
             self._assert_generic_relation_available(
                 external_object=external_object, relation_type=payload["relation_type"]
             )
@@ -378,6 +396,7 @@ class ExternalObjectServiceMixin:
                 raise DeweyNotFoundError(
                     f"External object not found: {payload['external_object_euid']}"
                 )
+            owy_prefix_auth.require_bound_run(external_object, payload["metadata"])
 
             relation_identity = (
                 f"{payload['target_type']}:{payload['target_euid']}:"
@@ -390,6 +409,11 @@ class ExternalObjectServiceMixin:
                 value=relation_identity,
             )
             if existing is not None:
+                if scope is not None and (
+                    str(existing.tenant_id) != scope.tenant_id
+                    or existing.json_addl.get("owy_producer_subject") != scope.subject
+                ):
+                    raise DeweyNotFoundError("External relation not found")
                 self._require_external_relation_pair(session, existing, target, external_object)
                 attach_external_relation(session, existing)
                 body = self._external_object_relation_response_with_external(session, existing)
@@ -403,12 +427,19 @@ class ExternalObjectServiceMixin:
                 )
                 return 200, body
 
+            # Both endpoint IDs belong in the request fingerprint and identity
+            # key. Their authoritative values come from the two lineages below.
+            relation_fields = {
+                key: value
+                for key, value in payload.items()
+                if key not in {"target_euid", "external_object_euid"}
+            }
             relation = self.backend.create_instance(
                 session,
                 template_code=EXTERNAL_OBJECT_RELATION_TEMPLATE,
                 name=relation_identity,
                 json_addl={
-                    **payload,
+                    **relation_fields,
                     "relation_identity_key": relation_identity,
                     "created_at": utc_now_iso(),
                 },

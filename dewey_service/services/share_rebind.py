@@ -12,6 +12,7 @@ from dewey_service.registry_access import principal
 from dewey_service.storage import storage_authorization_context
 from dewey_service.tapdb_backend import (
     ARTIFACT_LOCATION_REVISION_TEMPLATE,
+    lock_advisory_keys,
     normalize_instance_payload,
     utc_now_iso,
 )
@@ -42,14 +43,25 @@ def equivalent_objects(source, destination):
     }
 
 
+def _storage_coordinate_lock_key(uri, version_id):
+    return int.from_bytes(
+        sha256((uri + "\0" + str(version_id or "")).encode()).digest()[:8], "big", signed=True
+    )
+
+
 def lock_storage_coordinate(session, uri, version_id):
     """Same coordinate lock used by registry registration; caller orders multiple coordinates."""
     from sqlalchemy import text
 
-    key = int.from_bytes(
-        sha256((uri + "\0" + str(version_id or "")).encode()).digest()[:8], "big", signed=True
-    )
+    key = _storage_coordinate_lock_key(uri, version_id)
     session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+
+
+def lock_storage_coordinates(session, locations):
+    ordered = sorted({(uri, version_id or "") for uri, version_id in locations})
+    lock_advisory_keys(
+        session, [_storage_coordinate_lock_key(uri, version) for uri, version in ordered]
+    )
 
 
 class ShareRebindMixin:
@@ -70,6 +82,12 @@ class ShareRebindMixin:
         with self.backend.session_scope(commit=True) as session:
             artifact = self._registry_record(session, euid, action="edit")
             old = normalize_instance_payload(artifact)
+            if old.get("version_id") or version_id:
+                raise HTTPException(
+                    409, "Register a new file version instead of rebinding an immutable coordinate"
+                )
+            if self.backend.list_parents(session, child=artifact, relationship_type="revision_of"):
+                raise HTTPException(409, "A revision-backed prefix cannot change storage location")
             if old.get("storage_backend") != "s3":
                 raise ValueError("Only explicit S3-backed artifact locations can be rebound")
             revision = int(old.get("location_revision", 1))

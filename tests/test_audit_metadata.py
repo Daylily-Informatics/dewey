@@ -26,13 +26,13 @@ def test_authenticated_user_create_stamps_tapdb_object_email(
         principal_context(
             Principal(
                 subject="fixture-human-operator",
-                email="operator@lsmc.bio",
+                email="operator@services.example.invalid",
                 roles=("ADMIN",),
                 internal=True,
                 email_verified=True,
             )
         ),
-        authenticated_user_email_context("Operator@LSMC.BIO"),
+        authenticated_user_email_context("Operator@services.example.invalid"),
     ):
         status_code, artifact = service.register_artifact(
             artifact_type="report",
@@ -55,8 +55,8 @@ def test_authenticated_user_create_stamps_tapdb_object_email(
     payload = _artifact_payload(backend, artifact["artifact_euid"])
 
     assert status_code == 201
-    assert payload["created_by_email"] == "operator@lsmc.bio"
-    assert payload["updated_by_email"] == "operator@lsmc.bio"
+    assert payload["created_by_email"] == "operator@services.example.invalid"
+    assert payload["updated_by_email"] == "operator@services.example.invalid"
 
 
 def test_authenticated_user_edit_stamps_updated_email_without_backfilling_creator(
@@ -89,13 +89,13 @@ def test_authenticated_user_edit_stamps_updated_email_without_backfilling_creato
         principal_context(
             Principal(
                 subject="fixture-human-editor",
-                email="editor@lsmc.bio",
+                email="editor@services.example.invalid",
                 roles=("ADMIN",),
                 internal=True,
                 email_verified=True,
             )
         ),
-        authenticated_user_email_context("Editor@LSMC.BIO"),
+        authenticated_user_email_context("Editor@services.example.invalid"),
     ):
         service.verify_artifact_storage(
             artifact_euid=artifact["artifact_euid"],
@@ -106,7 +106,7 @@ def test_authenticated_user_edit_stamps_updated_email_without_backfilling_creato
     assert "created_by_email" not in before
     assert "updated_by_email" not in before
     assert "created_by_email" not in after
-    assert after["updated_by_email"] == "editor@lsmc.bio"
+    assert after["updated_by_email"] == "editor@services.example.invalid"
 
 
 def test_missing_or_service_auth_context_does_not_invent_audit_email(

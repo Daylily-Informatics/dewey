@@ -9,20 +9,18 @@ from pathlib import Path
 import yaml
 from cli_core_yo.app import create_app, run
 from cli_core_yo.spec import (
-    BackendDetectSpec,
     BackendValidationSpec,
     CliSpec,
     ConfigSpec,
     EnvSpec,
     ExecutionBackendSpec,
     PluginSpec,
-    PolicySpec,
     PrereqSpec,
     RuntimeSpec,
     XdgSpec,
 )
 
-from dewey_service.cli._registry_v2 import DEWEY_RUNTIME_TAG
+from dewey_service.cli._registry import DEWEY_RUNTIME_TAG
 from dewey_service.defaults import (
     build_default_config_template,
     default_cognito_logout_url,
@@ -66,7 +64,6 @@ def _build_spec() -> CliSpec:
         dist_name="dewey-service",
         root_help="Dewey — Development CLI for the canonical artifact registry service.",
         xdg=XdgSpec(app_dir_name=_config_dir_name()),
-        policy=PolicySpec(),
         config=ConfigSpec(
             xdg_relative_path=_config_filename(),
             template_bytes=build_default_config_template(),
@@ -85,14 +82,12 @@ def _build_spec() -> CliSpec:
                     name="dewey-conda",
                     kind="conda",
                     entry_guidance="source ./activate <deploy-name>",
-                    detect=BackendDetectSpec(env_vars=("CONDA_PREFIX",)),
                     validation=BackendValidationSpec(env_vars=("CONDA_PREFIX",)),
                 ),
                 ExecutionBackendSpec(
                     name="dewey-container",
                     kind="docker",
                     entry_guidance="Use the approved immutable Dewey image.",
-                    detect=BackendDetectSpec(env_vars=("DEWEY_EXECUTION_BACKEND",)),
                     validation=BackendValidationSpec(
                         env_vars=("DEWEY_EXECUTION_BACKEND",),
                         files=("/.dockerenv", "/app/dewey_service/cli/__init__.py"),
@@ -201,7 +196,7 @@ def _validate_dewey_config(content: str) -> list[str]:
             errors.append(f"Missing or empty required section: '{section}'")
 
     auth = config.get("auth") or {}
-    if isinstance(auth, dict):
+    if isinstance(auth, dict) and auth.get("mode", "cognito") == "cognito":
         cognito = auth.get("cognito")
         if not isinstance(cognito, dict) or not cognito:
             errors.append("auth.cognito is required and must be a mapping")
@@ -267,7 +262,7 @@ def _dewey_info_hook() -> list[tuple[str, str]]:
     try:
         from cli_core_yo.runtime import get_context
 
-        pid_file = get_context().xdg_paths.state / "server.pid"
+        pid_file = get_context().settings.xdg_paths.state / "server.pid"
         if pid_file.exists():
             pid = int(pid_file.read_text(encoding="utf-8").strip())
             os.kill(pid, 0)

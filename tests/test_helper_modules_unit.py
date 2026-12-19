@@ -9,30 +9,35 @@ import dewey_service.domain_access as domain_access
 import dewey_service.schema_drift as schema_drift
 
 
+APPROVED = ("operator.example.invalid", "services.example.invalid")
+
+
 def test_domain_host_normalization_and_approval() -> None:
     assert domain_access._normalize_host("") == ""
     assert domain_access._normalize_host(
-        "https://USER@example.daylilyinformatics.com:8443/path"
-    ) == ("example.daylilyinformatics.com")
+        "https://USER@example.operator.example.invalid:8443/path"
+    ) == ("example.operator.example.invalid")
     assert domain_access._normalize_host("localhost:8914") == "localhost"
     assert domain_access._normalize_host("[::1]:8914") == "::1"
-    assert domain_access._normalize_host("https://portal.lsmc.bio./") == "portal.lsmc.bio"
+    assert domain_access._normalize_host("https://portal.services.example.invalid./") == "portal.services.example.invalid"
 
-    assert domain_access.is_approved_domain("daylilyinformatics.com") is True
-    assert domain_access.is_approved_domain("portal.daylilyinformatics.com") is True
-    assert domain_access.is_approved_domain("example.org") is False
+    assert domain_access.is_approved_domain("operator.example.invalid", APPROVED) is True
+    assert domain_access.is_approved_domain("portal.operator.example.invalid", APPROVED) is True
+    assert domain_access.is_approved_domain("example.org", APPROVED) is False
     assert domain_access.is_local_host("https://localhost:8914") is True
-    assert domain_access.is_local_host("api.daylilyinformatics.com") is False
+    assert domain_access.is_local_host("api.operator.example.invalid") is False
 
 
 def test_domain_allowed_origin_and_host_lists() -> None:
     assert domain_access.is_allowed_origin("", allow_local=False) is False
     assert (
-        domain_access.is_allowed_origin("http://portal.daylilyinformatics.com", allow_local=False)
+        domain_access.is_allowed_origin("http://portal.operator.example.invalid", allow_local=False)
         is False
     )
     assert (
-        domain_access.is_allowed_origin("https://portal.daylilyinformatics.com", allow_local=False)
+        domain_access.is_allowed_origin(
+            "https://portal.operator.example.invalid", allow_local=False, approved_suffixes=APPROVED
+        )
         is True
     )
     assert domain_access.is_allowed_origin("https://localhost:8914", allow_local=False) is False
@@ -40,16 +45,18 @@ def test_domain_allowed_origin_and_host_lists() -> None:
     assert domain_access.is_allowed_origin("https://example.org", allow_local=True) is False
 
     trusted_no_local = domain_access.build_trusted_hosts(allow_local=False)
-    trusted_local = domain_access.build_trusted_hosts(allow_local=True)
+    trusted_local = domain_access.build_trusted_hosts(allow_local=True, approved_suffixes=APPROVED)
     trusted_local_set = set(trusted_local)
     assert "localhost" not in trusted_no_local
     assert "localhost" in trusted_local
-    assert {"*.daylilyinformatics.com", "daylilyinformatics.com"} <= trusted_local_set
+    assert {"*.operator.example.invalid", "operator.example.invalid"} <= trusted_local_set
 
-    regex_no_local = re.compile(domain_access.build_allowed_origin_regex(allow_local=False))
+    regex_no_local = re.compile(
+        domain_access.build_allowed_origin_regex(allow_local=False, approved_suffixes=APPROVED)
+    )
     regex_local = re.compile(domain_access.build_allowed_origin_regex(allow_local=True))
-    assert regex_no_local.match("https://portal.daylilyinformatics.com:8443")
-    assert regex_no_local.match("https://sub.api.lsmc.bio")
+    assert regex_no_local.match("https://portal.operator.example.invalid:8443")
+    assert regex_no_local.match("https://sub.api.services.example.invalid")
     assert not regex_no_local.match("https://localhost:8914")
     assert regex_local.match("https://localhost:8914")
     assert regex_local.match("https://[::1]:8914")

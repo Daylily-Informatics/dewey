@@ -67,7 +67,7 @@ class Persistence:
         self.backend.create_lineage = self.link
         self.backend.session_scope = self.scope
 
-    def create(self, *, session, template_code, name, properties, create_children):
+    def create(self, *, session, template_code, name, properties, create_children, tenant_id):
         assert session is self.session
         assert properties == {} and create_children is False
         self.factory_calls.append(template_code)
@@ -79,6 +79,7 @@ class Persistence:
             raise RuntimeError("injected native grant creation failure")
         created = row(template_code.split("/")[1], f"fixture-created-{len(self.rows)}")
         created.name = name
+        created.tenant_id = tenant_id
         created.json_addl = {
             "properties": {"factory_only": "fresh"},
             "action_groups": {"factory_group": "fresh"},
@@ -126,7 +127,7 @@ class Persistence:
 def actor_context():
     actor = Principal(
         subject="fixture-manager",
-        email="manager@example.test",
+        email="grant-fixture-manager@staff.example.invalid",
         roles=("ADMIN",),
         email_verified=True,
     )
@@ -293,7 +294,11 @@ def test_revoke_preserves_grants_and_history_with_fresh_native_envelopes(public_
         assert payload["properties"] == {"factory_only": "fresh"}
         assert payload["action_groups"] == {"factory_group": "fresh"}
         assert payload["audit_log"] == [{"factory_event": "fresh"}]
-        assert payload["created_by_email"] == payload["updated_by_email"] == "manager@example.test"
+        assert (
+            payload["created_by_email"]
+            == payload["updated_by_email"]
+            == "grant-fixture-manager@staff.example.invalid"
+        )
         assert payload["created_at"] != OLD_CREATED
         assert not {"euid", "name", "updated_at", "revoked_at", "target_euids"}.intersection(
             payload
@@ -336,6 +341,6 @@ def test_common_grant_writer_projects_policy_before_native_creation():
     source["include_patterns"].append("changed-after-write/**")
     assert created.json_addl["include_patterns"] == ["reports/**"]
     assert created.json_addl["properties"] == {"factory_only": "fresh"}
-    assert created.json_addl["created_by_email"] == "manager@example.test"
+    assert created.json_addl["created_by_email"] == "grant-fixture-manager@staff.example.invalid"
     assert not {"euid", "name", "updated_at", "target_euids"}.intersection(created.json_addl)
     assert f.service._grant_targets(f.store.session, created) == [f.members[0]]

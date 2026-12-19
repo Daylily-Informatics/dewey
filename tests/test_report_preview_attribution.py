@@ -15,7 +15,6 @@ from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
-from daylily_auth_cognito.browser.session import CONFIG_STATE_KEY, SessionPrincipal
 from daylily_tapdb import generic_instance, generic_instance_lineage
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
@@ -23,6 +22,7 @@ from sqlalchemy.sql import operators
 from sqlalchemy.sql.elements import BinaryExpression, BindParameter, False_
 
 from dewey_service.audit import authenticated_user_email_context, current_authenticated_user_email
+from dewey_service.browser_identity import SessionPrincipal
 from dewey_service.registry_access import (
     OPERATION_TEMPLATE,
     POLICY_TEMPLATE,
@@ -30,6 +30,7 @@ from dewey_service.registry_access import (
     current_principal,
     principal_context,
 )
+from dewey_service.report_delivery import preview_etag, section_bridge
 from dewey_service.report_preview import attach_report_preview, report_entry_page
 from dewey_service.services.share_policy import EVENT_TEMPLATE, GRANT_TEMPLATE
 from dewey_service.services.sharing import SharingServiceMixin
@@ -143,6 +144,9 @@ class Query:
     def first(self):
         return next(iter(self.all()), None)
 
+    def one_or_none(self):
+        return self.one() if self.rows else None
+
     def one(self):
         rows = self.all()
         assert len(rows) == 1
@@ -162,6 +166,7 @@ class Database:
         row = SimpleNamespace(
             uid=len(self.rows) + 1,
             euid=label,
+            euid_spec_version=None,
             template_uid=code,
             type=code.split("/")[1],
             domain_code="fixture",
@@ -222,7 +227,7 @@ class Database:
         edge.is_deleted = False
         self.lineages.append(edge)
 
-    def insert(self, *, session, template_code, name, properties, create_children):
+    def insert(self, *, session, template_code, name, properties, create_children, tenant_id):
         assert session.attribution.actor_subject == ACTOR.subject
         return self.create(template_code, f"persisted-fixture-{len(self.rows) + 1}")
 
@@ -267,6 +272,7 @@ def preview(monkeypatch):
         status="active",
         policy_revision=1,
         expires_at=None,
+        audience="recipients",
         denied_emails=[],
         delivery_modes=["gateway"],
         content_mode="www",
@@ -290,7 +296,8 @@ def preview(monkeypatch):
         status="active",
         policy_revision=1,
         expires_at=None,
-        recipient_type="registered",
+        recipient_type="email",
+        recipient=ACTOR.email,
         include_patterns=["**"],
         exclude_patterns=[],
     )
@@ -313,6 +320,7 @@ def preview(monkeypatch):
         (target, share, "has_share"),
         (share, grant, "share_grant"),
         (grant, target, "share_grant_target"),
+        (grant, context, "preview_grant"),
     ):
         database.link(parent, child, relationship)
     settings = SimpleNamespace(
@@ -322,7 +330,7 @@ def preview(monkeypatch):
         share_content_host_suffix="content.example.test",
         share_session_generation="generation-fixture",
         cognito_group_role_map={},
-        registry_internal_domains={"lsmc.bio"},
+        registry_internal_domains={"services.example.invalid"},
         share_trusted_proxy_peer="127.0.0.1",
         share_ingress_assertion_header="X-Dewey-Tailnet-Assertion",
         share_ingress_assertion="private-fixture-" * 3,
@@ -340,7 +348,7 @@ def preview(monkeypatch):
     backend.factory = SimpleNamespace(create_instance=database.insert)
     monkeypatch.setattr("dewey_service.tapdb_backend.get_db", database.connect)
     monkeypatch.setattr("dewey_service.tapdb_backend.update_object", database.update)
-    monkeypatch.setattr("dewey_service.performance.instrument_engine", lambda engine: None)
+    monkeypatch.setattr("dewey_service.tapdb_backend.instrument_engine", lambda engine: None)
     state = SimpleNamespace(
         disabled=False, verify_hook=None, storage_calls=[], bodies=[], signed_in=True
     )
@@ -387,9 +395,11 @@ def preview(monkeypatch):
     service._require_storage = lambda: SimpleNamespace(object_response=stored_object)
     app = FastAPI()
     app.state.settings = settings
-    app.state.__dict__[CONFIG_STATE_KEY] = SimpleNamespace(server_instance_id=None)
     session_user = SessionPrincipal(
         user_sub=ACTOR.subject,
+        name=None,
+        cognito_groups=[],
+        auth_mode="external_broker",
         email=ACTOR.email,
         roles=list(ACTOR.roles),
         app_context={"dewey_session_binding_euid": binding.euid},
@@ -404,7 +414,8 @@ def preview(monkeypatch):
                 dict(scope.get("headers", ())).get(b"host") == b"dewey.example.test"
                 and state.signed_in
             )
-            scope["session"] = session_user.to_session_dict() if signed_in else {}
+            scope.setdefault("state", {})["dewey_principal"] = session_user if signed_in else None
+            scope["session"] = {}
             with (
                 principal_context(ACTOR if signed_in else None),
                 authenticated_user_email_context(ACTOR.email if signed_in else None),
@@ -484,7 +495,11 @@ def test_isolated_challenge_handoff_and_asset_audits_have_native_viewer_attribut
     )
 
     report = p.client.get(accepted.headers["location"])
-    assert report.status_code == 200 and report.content == b"<html>report</html>"
+    assert report.status_code == 200
+    assert report.headers["etag"] == preview_etag('"fixture-etag"')
+    assert report.content == b"<html>report</html>" + section_bridge(
+        report.headers["etag"], p.settings.share_application_origin
+    )
     request = Request(
         {"type": "http", "method": "GET", "path": "/fetch/fixture", "headers": [], "app": p.app}
     )

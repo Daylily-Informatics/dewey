@@ -110,7 +110,7 @@ def test_share_behaviors() -> None:
         assert explicit_share["expires_at"] == explicit_expiry
         deadline = datetime.fromisoformat(auto_share["expires_at"])
         assert (
-            now + timedelta(days=30) <= deadline <= datetime.now(timezone.utc) + timedelta(days=30)
+            now + timedelta(days=14) <= deadline <= datetime.now(timezone.utc) + timedelta(days=14)
         )
         artifact_shares = service.list_shares(
             target_kind="artifact_object", target_euid=artifact.euid
@@ -125,9 +125,12 @@ def test_share_behaviors() -> None:
         assert access == {
             "share_euid": auto_share["share_euid"],
             "delivery_mode": "gateway",
-            "browser_path": f"/fetch/{auto_share['share_euid']}",
-            "manifest_path": f"/fetch/{auto_share['share_euid']}?format=manifest",
-            "archive_path": f"/fetch/{auto_share['share_euid']}?format=tar",
+            "policy_revision": 1,
+            "activation_generation": 0,
+            "browser_path": f"/fetch/{auto_share['share_euid']}?policy_revision=1&activation_generation=0",
+            "manifest_path": f"/fetch/{auto_share['share_euid']}?format=manifest&policy_revision=1&activation_generation=0",
+            "archive_path": f"/fetch/{auto_share['share_euid']}?format=tar&policy_revision=1&activation_generation=0",
+            "authority": "Current verified identity and current recipient grants are required on every request; these paths are not bearer credentials",
         }
         for removed_mode in ("presigned_s3", "presigned_s3_manifest"):
             with pytest.raises(HTTPException) as removed:
@@ -183,19 +186,19 @@ def test_external_object_relation_lifecycle(service: DeweyService) -> None:
     )
 
     create_code, external_object = service.create_external_object(
-        external_system="bloom",
-        external_object_type="sample",
-        external_object_id="sample-123",
-        external_uri="https://bloom.example.com/samples/123",
+        external_system="dyec",
+        external_object_type="dayoa_analysis_directory",
+        external_object_id="analysis-directory-123",
+        external_uri="s3://example-test-bucket/analysis-directory-123/",
         metadata={"tenant": "acme"},
         idempotency_key="idem-external-object",
         reference_target={"kind": "non_federated"},
     )
     replay_code, replay_external = service.create_external_object(
-        external_system="bloom",
-        external_object_type="sample",
-        external_object_id="sample-123",
-        external_uri="https://bloom.example.com/samples/123",
+        external_system="dyec",
+        external_object_type="dayoa_analysis_directory",
+        external_object_id="analysis-directory-123",
+        external_uri="s3://example-test-bucket/analysis-directory-123/",
         metadata={"tenant": "acme"},
         idempotency_key="idem-external-object-2",
         reference_target={"kind": "non_federated"},
