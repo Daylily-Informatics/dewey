@@ -2,7 +2,7 @@
 
 | Reader | Start here | Related contract |
 | --- | --- | --- |
-| Operators | [Configuration](configuration.md) | [Token administration](token-administration.md) |
+| Operators | [Configuration](configuration.md) and [discovery](becoming_a_discoverable_service.md) | [Token administration](token-administration.md) |
 | Client developers | [CLI and HTTP walkthrough](how-tos.md) | [API map](apis.md) |
 | Registry maintainers | [Architecture](architecture.md) | [Storage revisions](storage-revisions.md) |
 | Library users | [Browser guide](gui.md) | [Managed sharing](sharing.md) |

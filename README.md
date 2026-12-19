@@ -5,6 +5,19 @@ grants access to specific recipients. A file identifies an object version. A
 prefix names a location. A set groups issued records. Registration, an access
 grant and a completed download each have their own evidence.
 
+## What does the registry record?
+
+```mermaid
+flowchart LR
+    P[Producer] -->|registers a version| R[Dewey record]
+    R -->|identifies| F[File version]
+    M[Manager] -->|grants access| S[Share]
+    S -->|references| R
+    S -->|authorizes| U[Recipient]
+    U -->|requests data| G[Delivery gateway]
+    G -->|records outcome| E[Transfer event]
+```
+
 ## Where should I start?
 
 | Task | Guide |

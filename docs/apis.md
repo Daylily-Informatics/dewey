@@ -27,3 +27,23 @@ See the [registry handlers](../dewey_service/registry_api.py),
 [managed sharing contract](sharing.md), [storage reference](storage-revisions.md)
 [producer registration](analysis-registration.md), [Atlas delivery](atlas-commercial-delivery.md),
 [Labcore owner registration](labcore_owner_api.md) and [run events](sequencer_run_registration.md#events).
+
+## Which individual resource operations are available?
+
+These resource routes complement the record API. The caller needs the applicable
+tenant and object permissions. Follow the installed schema for payloads,
+idempotency keys and state transitions.
+
+| Work | Operations |
+| --- | --- |
+| Inspect health and discovery | `GET /healthz`, `GET /readyz`, `GET /health`, `GET /obs_services`, `GET /obs_documentation`, `GET /api_health`, `GET /endpoint_health`, `GET /db_health`, `GET /my_health`, `GET /auth_health`. See [discovery](becoming_a_discoverable_service.md). |
+| Start or complete browser sign-in | `GET /login`, `GET /auth/login`, `GET /auth/callback` |
+| Find and save literature | `POST /api/v1/literature/search`, `POST /api/v1/literature/save`, `GET /api/v1/literature/saves/mine`, `PATCH /api/v1/literature/saves/{literature_save_euid}` |
+| Query and export results | `POST /api/search/v2/query`, `POST /api/search/v2/export` |
+| Register and inspect artifacts | `GET` and `POST /api/v1/artifacts`, `GET /api/v1/artifacts/{artifact_euid}`, `POST /api/v1/artifacts/import`, `POST /api/v1/artifact-prefixes` |
+| Start and complete an upload | `POST /api/v1/artifacts/upload-sessions`, `POST /api/v1/artifacts/upload-sessions/{upload_token}/complete` |
+| Verify storage and request protection | `POST /api/v1/artifacts/{artifact_euid}/storage/verify`, `POST /api/v1/artifacts/{artifact_euid}/storage/lock` |
+| Manage sets and membership | `GET` and `POST /api/v1/artifact-sets`, `GET /api/v1/artifact-sets/{artifact_set_euid}`, `POST /api/v1/artifact-sets/{artifact_set_euid}/members`, `DELETE /api/v1/artifact-sets/{artifact_set_euid}/members/{artifact_euid}` |
+| Resolve a target | `POST /api/v1/resolve/artifact`, `POST /api/v1/resolve/artifact-set` |
+| Manage and audit access | `GET /api/v1/artifacts/{artifact_euid}/shares`, `POST /api/v1/shares`, `GET /api/v1/shares/{share_euid}`, `POST /api/v1/shares/{share_euid}/access-package`, `POST /api/v1/shares/{share_euid}/revoke`, `GET /api/v1/shares/{share_euid}/audit` |
+| Connect an external record | `POST /api/v1/external-objects`, `POST /api/v1/external-object-relations`, `GET /api/v1/{target_type}/{target_euid}/external-object-relations` |

@@ -5,7 +5,7 @@ import io
 import json
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 import yaml
@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from dewey_service.app import create_app
 from dewey_service.defaults import build_default_config_template
-from dewey_service.settings import Settings
+from dewey_service.settings import Settings, clear_settings_cache
 
 
 def explicit_application_settings() -> dict[str, Any]:
@@ -1889,7 +1889,7 @@ def explicit_tapdb_test_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
 
 
 @pytest.fixture(autouse=True)
-def explicit_config_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+def explicit_config_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
     config_path = tmp_path / "dewey-config-test.yaml"
     config = yaml.safe_load(build_default_config_template(session_secret_key="test-session-secret"))
     for key, value in explicit_application_settings().items():
@@ -1901,7 +1901,12 @@ def explicit_config_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pat
             config["share"][key.removeprefix("share_")] = value
     config_path.write_text(yaml.safe_dump(config))
     monkeypatch.setenv("DEWEY_CONFIG", str(config_path))
-    return config_path
+    # The application caches deployment settings. Each test selects a new file.
+    clear_settings_cache()
+    try:
+        yield config_path
+    finally:
+        clear_settings_cache()
 
 
 @pytest.fixture

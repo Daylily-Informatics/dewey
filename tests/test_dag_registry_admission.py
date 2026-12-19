@@ -23,6 +23,7 @@ def boundary(monkeypatch):
         dag_read_token_sha256=sha256(TOKEN.encode()).hexdigest(),
         dag_read_actor="dewey-dag-reader-offline",
         dag_read_tapdb_config=None,
+        registry_staff_domain="staff.example.invalid",
         registry_internal_domains=["staff.example.invalid"],
         auth_mode="cognito",
         share_trusted_proxy_peer="127.0.0.1",

@@ -77,3 +77,20 @@ retains its download state. An interrupted transfer can resume with the
 same identifier and destination using `--resume`. The recipient's completion
 result describes the transfer. A manager can view the corresponding delivery
 events in the share's activity view.
+
+## Prepare a development installation
+
+In the repository shell the activation syntax is `source ./activate <deploy-name>`.
+Replace the argument with the exact development deployment name. Run
+`dewey --json version` to identify the checkout. Use `dewey config init`
+for a new configuration. In the database settings, replace the placeholder
+`/absolute/path/to/tapdb-config.yaml` with the path of the provisioned
+runtime file. Review [service configuration](configuration.md) before startup.
+
+Use `dewey db lifecycle` to identify the owning database tools. After the
+operator prepares the database, use `dewey db verify-templates` to check the
+bindings and `dewey runtime check` to check the service configuration.
+Start the development server with `dewey server start --port 8914`.
+
+For the isolated sharing contract fixtures, the focused test command is
+`DEWEY_DEPLOYMENT_CODE=contract python -m pytest tests/test_share_management.py tests/test_share_grant_revision_envelope.py -q`.
