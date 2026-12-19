@@ -1,9 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {createEnvironment, flush, plain} = require('./dom_fixture.cjs');
+const {createEnvironment, Element, flush, plain} = require('./dom_fixture.cjs');
 
 function accountFixture(responder) {
-  const env = createEnvironment({fetch: responder});
+  const env = createEnvironment({fetch: (url, options) => url === '/recipient/account?view=appearance'
+    ? {font_size_offset_px: 0} : responder(url, options)});
+  for (const id of ['text-size', 'font-offset', 'font-message']) new Element(env.document, 'div', {id});
+  env.document.documentElement = {style: {setProperty(name, value) { this[name] = value; }}};
   env.node('editor-body').innerHTML = '<form id="token-form"><input name="name" value="fixture"><input name="lifetime_days" value="1"><button>Create</button></form>';
   env.load('recipient-account.js');
   return env;
@@ -36,7 +39,7 @@ test('recipient creation posts only name and finite lifetime, shows credential o
   assert.equal(env.node('new-token').innerHTML, '');
   assert.equal(env.node('new-token').hidden, false);
   assert.equal(env.node('token-form').querySelector('button').disabled, false);
-  assert.equal(env.calls.filter(value => !value.options.method).length, 2);
+  assert.equal(env.calls.filter(value => value.url === '/api/v2/recipient/tokens' && !value.options.method).length, 2);
 });
 
 test('recipient creation failure clears previous one-use display and reenables submission', async () => {
@@ -63,7 +66,7 @@ for (const fail of [false, true]) test(`recipient revoke ${fail ? 'failure retai
   const button = env.node('tokens').children[0].children[3].children[0];
   await button.onclick();
   await flush();
-  assert.equal(env.calls[1].url, '/api/v2/recipient/tokens/token%20fixture/revoke');
+  assert.equal(env.calls.find(value => value.options.method === 'POST').url, '/api/v2/recipient/tokens/token%20fixture/revoke');
   if (fail) {
     assert.equal(button.disabled, false);
     assert.match(env.node('message').textContent, /Request failed \(503\)/);
@@ -77,13 +80,37 @@ test('recipient initial list failure is visible without exposing a credential', 
   assert.equal(env.node('tokens').children.length, 0);
 });
 
+test('recipient text size reflects the saved preference and retains it when a change is denied', async () => {
+  const env = accountFixture((url, options) => {
+    if (url !== '/recipient/account') return [];
+    const change = JSON.parse(options.body);
+    return change.font_size_offset_px === 2 ? {status: 409, body: {detail: 'Cannot save'}} : change;
+  });
+  await flush();
+  const controls = env.node('text-size');
+  const click = step => controls.listeners.click[0]({target: new Element(env.document, 'button', {'data-step': step})});
+  assert.equal(env.node('font-offset').textContent, '0 px');
+  await click('1');
+  assert.equal(env.node('font-offset').textContent, '+1 px');
+  assert.equal(env.document.documentElement.style['--dayhoff-font-offset'], '1px');
+  await click('1');
+  assert.equal(env.node('font-message').textContent, 'Cannot save');
+  assert.equal(env.node('font-offset').textContent, '+1 px');
+  assert.equal(controls.disabled, false);
+  await click('reset');
+  assert.equal(env.node('font-offset').textContent, '0 px');
+  assert.equal(env.node('font-message').textContent, 'Text size saved.');
+});
+
+const expiryPolicy = {internal_domains: ['staff.example.invalid','services.example.invalid'], creator_internal_verified: true, creator: {email: 'creator@staff.example.invalid', email_verified: true, service: false}};
+
 function share(changes = {}) {
   return {euid: 'share-fixture', share_euid: 'share-fixture', target_euid: 'target-fixture', name: 'Synthetic report',
     purpose: '', targets: [{euid: 'target-fixture', name: 'Report', kind: 'prefix'}], expires_at: null,
     status: 'active', audience: 'recipients', content_mode: 'www', report_entrypoint: 'nested/report name.html', report_bundle_root: '',
     policy_revision: 3, include_patterns: ['**'], exclude_patterns: [], denied_emails: [], member_count: 1,
-    live_prefix: true, can_manage: true, aliases: [],
-    grants: [{grant_euid: 'grant-fixture', recipient_type: 'email', recipient: 'viewer@example.test', status: 'active',
+    live_prefix: true, can_manage: true, aliases: [], expiry_policy: expiryPolicy,
+    grants: [{grant_euid: 'grant-fixture', recipient_type: 'email', recipient: 'viewer@staff.example.invalid', status: 'active',
       include_subdomains: false, include_patterns: ['**'], exclude_patterns: [], expires_at: null, target_euids: ['target-fixture']}], ...changes};
 }
 
@@ -101,29 +128,29 @@ function sharingFixture({detail = share(), api} = {}) {
     modal: markup => { env.node('editor-body').innerHTML = markup; env.node('editor').showModal(); },
     render: async () => { env.renderCount++; },
     safe: async fn => { try { await fn(); } catch (error) { env.errors.push(error.message); } },
-    api: async (path, method = 'GET', body) => { env.apiCalls.push({path, method, body: body === undefined ? undefined : plain(body)}); return (api || defaultAPI)(path, method, body); }});
+    api: async (path, method = 'GET', body) => { env.apiCalls.push({path, method, body: body === undefined ? undefined : plain(body)});
+      return path === '/api/v1/registry/share-expiry-policy' ? expiryPolicy : (api || defaultAPI)(path, method, body); }});
   return env;
 }
 
 function policyForm(env, overrides = {}) {
   const form = env.node('managed-share-form');
-  form.elements.share_indefinite.checked = true;
-  for (const [name, value] of Object.entries(overrides)) form.elements[name].value = value;
-  for (const row of form.querySelectorAll('[data-grant]')) {
-    const prefix = 'g' + row.dataset.grant;
-    form.elements[prefix + '_indefinite'].checked = true;
+  for (const [name, value] of Object.entries(overrides)) {
+    form.elements[name].value = value;
+    form.listeners.input[0]({target: form.elements[name]});
   }
   return form;
 }
 
-test('sharing editor creates registered-public WWW share with explicit indefinite lifetime and no anonymous grant', async () => {
+test('sharing editor creates registered-public WWW share with finite default lifetime and no anonymous grant', async () => {
   const env = sharingFixture({api: (path, method) => method === 'POST' ? {euid: 'new-share-fixture'} : {kind: 'prefix', name: '<script>report</script>'}});
   await env.sharing.editor('target-fixture');
   const form = policyForm(env, {audience: 'public_registered', content_mode: 'www', report_entrypoint: 'multiqc.html'});
   form.elements.g0_recipient.value = '';
   await env.submit('managed-share-form');
   const created = env.apiCalls.find(call => call.method === 'POST');
-  assert.equal(created.body.expires_at, null);
+  assert.equal(form.elements.share_indefinite.disabled, true);
+  assert.equal(Math.round((Date.parse(created.body.expires_at) - Date.now()) / 86400000), 14);
   assert.deepEqual(created.body.grants, []);
   assert.deepEqual(created.body.allowed_users, []);
   assert.deepEqual(created.body.delivery_modes, ['gateway']);
@@ -133,8 +160,10 @@ test('sharing editor creates registered-public WWW share with explicit indefinit
   assert.match(env.node('editor-body').innerHTML, /&lt;script&gt;report&lt;\/script&gt;/);
 });
 
-test('sharing editor preserves explicit domain/email scopes and null expiry when editing', async () => {
-  const detail = share({grants: [share().grants[0], {...share().grants[0], grant_euid: 'domain-grant-fixture',
+test('sharing editor preserves explicit domain/email scopes and finite expiry when editing', async () => {
+  const expires_at = new Date(Date.now() + 7 * 86400000).toISOString();
+  const grant = {...share().grants[0], expires_at};
+  const detail = share({expires_at, grants: [grant, {...grant, grant_euid: 'domain-grant-fixture',
     recipient_type: 'domain', recipient: 'outside.example.test', include_subdomains: true}]});
   const env = sharingFixture();
   await env.sharing.editor('target-fixture', detail);
@@ -143,6 +172,7 @@ test('sharing editor preserves explicit domain/email scopes and null expiry when
   await env.submit('managed-share-form');
   const updated = env.apiCalls.find(call => call.method === 'PATCH');
   assert.equal(updated.body.policy_revision, 3);
+  assert.equal(updated.body.expires_at, expires_at);
   assert.equal(updated.body.grants[0].grant_euid, 'grant-fixture');
   assert.deepEqual(updated.body.grants[0].target_euids, ['target-fixture']);
   assert.deepEqual(updated.body.allowed_domains, ['outside.example.test']);
@@ -156,6 +186,7 @@ test('sharing editor resolves changed target IDs and submits typed target set at
   policyForm(env, {target_euids: 'target-fixture\nnew-fixture\nnew-fixture'});
   await env.submit('managed-share-form');
   const updated = env.apiCalls.find(call => call.method === 'PATCH');
+  assert.equal(updated.body.expires_at, null);
   assert.deepEqual(updated.body.targets, [{target_kind: 'artifact_prefix', target_euid: 'target-fixture'}, {target_kind: 'artifact_object', target_euid: 'new-fixture'}]);
   assert.equal(updated.body.policy_revision, 3);
 });
@@ -163,15 +194,17 @@ test('sharing editor resolves changed target IDs and submits typed target set at
 for (const [name, change, message] of [
   ['missing WWW entry', form => { form.elements.report_entrypoint.value = ''; }, /exact HTML entrypoint/],
   ['empty include policy', form => { form.elements.include_patterns.value = ''; }, /share-wide include/],
-  ['blank named recipient', form => { form.elements.g0_recipient.value = ''; }, /Each grant needs/],
+  ['blank named recipient', form => { form.elements.g0_recipient.value = ''; form.listeners.input[0]({target: form.elements.g0_recipient}); }, /Each grant needs/],
   ['email subdomain flag', form => { form.elements.g0_subdomains.checked = true; }, /only for domain grants/],
   ['zero targets', form => { form.elements.target_euids.value = ''; }, /at least one target/],
   ['removed scoped target', form => { form.elements.target_euids.value = 'other-fixture'; form.elements.g0_targets.selectedOptions = [{value: 'target-fixture'}]; }, /still selects a removed target/],
-  ['invalid finite expiry', form => { form.elements.share_indefinite.checked = false; form.elements.share_offset.value = '+14:30'; }, /explicit UTC offset/],
+  ['invalid finite expiry', form => { form.elements.share_indefinite.checked = false; form.elements.share_offset.value = '+14:30'; form.listeners.input[0]({target: form.elements.share_offset}); }, /explicit UTC offset/],
   ['indefinite grant beyond finite share', form => { form.elements.share_indefinite.checked = false; }, /Grant expiry must not exceed/],
 ]) test(`sharing editor rejects ${name} without policy mutation`, async () => {
   const env = sharingFixture({api: () => ({kind: 'prefix'})});
-  await env.sharing.editor('target-fixture', share({expires_at: new Date(Date.now() + 86400000).toISOString()}));
+  const expires_at = new Date(Date.now() + 86400000).toISOString();
+  const grant = {...share().grants[0], expires_at: name === 'indefinite grant beyond finite share' ? null : expires_at};
+  await env.sharing.editor('target-fixture', share({expires_at, grants: [grant]}));
   const form = policyForm(env); change(form);
   await env.submit('managed-share-form');
   assert.ok(env.errors.some(value => message.test(value)), env.errors.join(';'));
@@ -203,11 +236,11 @@ test('duplicate share submission is suppressed and failed save reenables the for
 
 test('registered-public editor does not manufacture explicit email grants', async () => {
   const env = sharingFixture();
-  await env.sharing.editor('target-fixture', share({audience: 'public_registered', grants: [{recipient_type: 'registered', status: 'active'}]}));
+  await env.sharing.editor('target-fixture', share({audience: 'public_registered', expires_at: new Date(Date.now() + 86400000).toISOString(), grants: [{recipient_type: 'registered', status: 'active'}]}));
   policyForm(env);
   await env.submit('managed-share-form');
   assert.deepEqual(env.apiCalls[0].body.grants, []);
-  await env.sharing.editor('target-fixture', share({grants: []}));
+  await env.sharing.editor('target-fixture', share({expires_at: new Date(Date.now() + 86400000).toISOString(), grants: []}));
   policyForm(env);
   await env.submit('managed-share-form');
   assert.match(env.errors.at(-1), /at least one recipient grant/);
@@ -218,7 +251,7 @@ test('share pages render indefinite/public and expired policies without treating
   const env = sharingFixture({detail});
   await env.sharing.page('share-fixture');
   assert.match(env.node('content').innerHTML, /No expiry/);
-  assert.match(env.node('content').innerHTML, /Public with registration/);
+  assert.match(env.node('content').innerHTML, /Verified staff on the trusted network/);
   assert.match(env.node('share-browser').innerHTML, /\/fetch\/share-fixture\/nested\/report%20name.html\?download=true/);
   assert.match(env.node('share-aliases').innerHTML, /friendly-fixture/);
   detail.status = 'revoked'; detail.can_manage = false;
@@ -228,70 +261,40 @@ test('share pages render indefinite/public and expired policies without treating
   assert.match(env.node('content').innerHTML, /no longer grants access/);
 });
 
-async function managerReportPreview(changes = {}) {
-  const origin = 'https://pv-' + 'a'.repeat(32) + '.content.example.test';
-  const view = {preview_origin: origin, challenge_url: origin + '/__dewey_preview/challenge',
-    handoff_endpoint: '/api/v1/registry/shares/share-fixture/preview/context-fixture/handoff',
-    context_euid: 'context-fixture', expires_at: '2099-01-01T00:00:00Z', ...changes};
-  const env = sharingFixture({api: (path, method) => {
-    if (path.includes('/contents?')) return {items: [{target_euid: 'target-fixture', name: 'report.html',
-      relative_key: 'nested/report.html', size: 123}], incomplete: false, continuation_token: null};
-    if (method === 'GET') return share();
-    if (path.endsWith('/preview')) return view;
-    if (path.endsWith('/handoff')) return {token: 'one-use-handoff-fixture'};
-    throw Error('Unexpected report request');
-  }});
+test('configured WWW report opens its durable recipient URL without asking for bundle configuration', async () => {
+  const env = sharingFixture({detail: share({report_bundle_root: 'nested/'})});
   await env.sharing.page('share-fixture');
-  await env.sharing.handle('sharing-report', '0');
-  await env.submit('report-root-form');
-  return {env, view};
-}
-
-test('manager report preview permits local form-driven downloads while keeping isolated one-use handoff', async () => {
-  const {env, view} = await managerReportPreview();
-  assert.deepEqual(env.errors, []);
-  const frame = env.node('share-report-frame');
-  assert.deepEqual(frame.getAttribute('sandbox').split(/\s+/).sort(),
-    ['allow-downloads', 'allow-forms', 'allow-same-origin', 'allow-scripts']);
-  assert.equal(frame.getAttribute('referrerpolicy'), 'no-referrer');
-  assert.equal(frame.src, view.challenge_url);
-  assert.deepEqual(env.apiCalls.find(call => call.path.endsWith('/preview')).body,
-    {target_euid: 'target-fixture', relative_key: 'nested/report.html', bundle_root: 'nested/'});
-  const listener = env.windows.message[0];
-  const challenge = {origin: view.preview_origin, source: frame.contentWindow,
-    data: {type: 'dewey-preview-challenge', context_euid: view.context_euid, challenge: 'b'.repeat(64)}};
-  for (const invalid of [
-    {...challenge, origin: env.location.origin},
-    {...challenge, source: {}},
-    {...challenge, data: {...challenge.data, type: 'unrelated'}},
-    {...challenge, data: {...challenge.data, context_euid: 'other-context-fixture'}},
-    {...challenge, data: {...challenge.data, challenge: 42}},
-  ]) listener(invalid);
-  await flush();
-  assert.equal(env.apiCalls.filter(call => call.path.endsWith('/handoff')).length, 0);
-  listener(challenge); listener(challenge); await flush();
-  const handoffs = env.apiCalls.filter(call => call.path.endsWith('/handoff'));
-  assert.equal(handoffs.length, 1);
-  assert.equal(handoffs[0].path, view.handoff_endpoint);
-  assert.deepEqual(handoffs[0].body, {challenge: challenge.data.challenge});
-  assert.equal(env.document.submissions.length, 1);
-  const form = env.document.submissions[0];
-  assert.equal(form.action, view.preview_origin + '/__dewey_preview/handoff');
-  assert.equal(form.method, 'POST');
-  assert.equal(form.target, frame.name);
-  assert.equal(form.children[0].name, 'token');
-  assert.equal(form.children[0].value, 'one-use-handoff-fixture');
-  assert.equal(form.removed, true);
-  assert.deepEqual(env.assigned, []);
-  env.node('editor').close();
-  assert.equal(env.windows.message.length, 0);
+  const browser = env.node('share-browser').innerHTML;
+  assert.match(browser, /href="\/fetch\/share-fixture\/nested\/report%20name.html">View report<\/a>/);
+  assert.doesNotMatch(browser, /sharing-report/);
+  assert.equal(env.node('report-root-form'), null);
+  assert.equal(env.apiCalls.some(call => call.method === 'POST'), false);
 });
 
-test('manager report preview rejects a handoff endpoint outside the application origin', async () => {
-  const {env} = await managerReportPreview({handoff_endpoint: 'https://outside.example.test/handoff'});
-  assert.deepEqual(env.errors, ['Invalid isolated report handoff configuration.']);
-  assert.equal(env.node('share-report-frame'), null);
-  assert.equal(env.document.submissions.length, 0);
+test('single object WWW report uses its saved filename when its target-relative key is empty', async () => {
+  const detail = share({report_entrypoint: 'report.html', report_bundle_root: '', live_prefix: false});
+  const env = sharingFixture({api: path => path.includes('/contents?') ?
+    {items: [{target_euid: 'target-fixture', name: 'report.html', relative_key: ''}], incomplete: false} : detail});
+  await env.sharing.page('share-fixture');
+  assert.match(env.node('share-browser').innerHTML, /href="\/fetch\/share-fixture\/report.html">View report<\/a>/);
+});
+
+test('multi-target WWW reports retain their persisted target namespace', async () => {
+  const detail = share({member_count: 2, report_entrypoint: 'target-fixture/nested/report name.html'});
+  const env = sharingFixture({detail});
+  await env.sharing.page('share-fixture');
+  assert.match(env.node('share-browser').innerHTML,
+    /href="\/fetch\/share-fixture\/target-fixture\/nested\/report%20name.html">View report<\/a>/);
+});
+
+for (const changes of [
+  {content_mode: 'download', report_entrypoint: null},
+  {report_entrypoint: 'other/report.html'},
+]) test('HTML without a matching configured WWW entrypoint remains a download', async () => {
+  const env = sharingFixture({detail: share(changes)});
+  await env.sharing.page('share-fixture');
+  assert.doesNotMatch(env.node('share-browser').innerHTML, /View report|sharing-report/);
+  assert.match(env.node('share-browser').innerHTML, /download=true/);
 });
 
 test('alias claim, copied report URL, permanent retirement and grant revoke carry reviewed revision', async () => {
@@ -402,14 +405,14 @@ test('manager rebind refuses missing current revision or blank reason before sen
   assert.equal(env.node('rebind-form').querySelector('button').disabled, false);
 });
 
-for (const lifetime of ['0', '31', '1.5', 'not-a-number']) test(`manager token lifetime ${lifetime} is rejected before issuance`, async () => {
+for (const lifetime of ['0', '366', '1.5', 'not-a-number']) test(`manager token lifetime ${lifetime} is rejected before issuance`, async () => {
   const env = await registryFixture(); await env.click('token-create');
   env.node('token-form').elements.lifetime_days.value = lifetime; await env.submit('token-form');
   assert.equal(env.calls.length, 0);
-  assert.match(env.node('notice').textContent, /1–30 days/);
+  assert.match(env.node('notice').textContent, /1–365 days/);
 });
 
-for (const lifetime of ['1', '30']) test(`manager token lifetime boundary ${lifetime} sends intended role and escapes one-use display`, async () => {
+for (const lifetime of ['1', '30', '365']) test(`manager token lifetime boundary ${lifetime} sends intended role and escapes one-use display`, async () => {
   const env = await registryFixture({fetch: () => ({token: '<credential-fixture>', expires_at: 'future'})});
   await env.click('token-create');
   env.node('token-form').elements.lifetime_days.value = lifetime; await env.submit('token-form');

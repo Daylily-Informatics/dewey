@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
-from cli_core_yo import output
 from cli_core_yo.app import run as run_cli
 
 import dewey_service.cli as cli_module
@@ -19,7 +20,6 @@ from dewey_service.settings import Settings
 
 
 def _invoke(argv: list[str]) -> int:
-    output._reset_console()
     return run_cli(cli_module._build_spec(), argv)
 
 
@@ -156,7 +156,7 @@ def test_server_start_parses_tls_options(monkeypatch, capsys, tmp_path: Path) ->
     ]
 
 
-def test_config_init_show_validate_and_status(monkeypatch, tmp_path: Path, capsys) -> None:
+def test_config_init_and_approved_path(monkeypatch, tmp_path: Path, capsys) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("DEWEY_DEPLOYMENT_CODE", "local")
     monkeypatch.delenv("AWS_PROFILE", raising=False)
@@ -166,7 +166,7 @@ def test_config_init_show_validate_and_status(monkeypatch, tmp_path: Path, capsy
     config_path = tmp_path / "dewey-local" / "dewey-config-local.yaml"
 
     assert init_exit == 0
-    assert "Config file created" in init_output
+    assert "Wrote" in init_output and str(config_path) in init_output
     assert config_path.exists()
     config_text = config_path.read_text(encoding="utf-8")
     assert "storage:" in config_text
@@ -185,19 +185,16 @@ def test_config_init_show_validate_and_status(monkeypatch, tmp_path: Path, capsy
     )
     assert "session_secret_key: dewey-session-secret-change-me" not in config_text
     assert "allowed_email_domains:" in config_text
-    assert "default_tenant_id: 00000000-0000-0000-0000-000000000000" in config_text
+    assert "default_tenant_id" not in config_text
+    assert "registry_service_principals: {}" in config_text
     assert "auto_provision_allowed_domains:" in config_text
     assert "ui:" in config_text
     assert "show_environment_chrome: true" in config_text
     assert 'profile: ""' in config_text
 
-    show_exit = _invoke(["config", "show"])
-    show_output = capsys.readouterr().out
-    assert show_exit == 0
-    assert "application:" in show_output
-    assert "database:" in show_output
-    assert "storage:" in show_output
-    assert "show_environment_chrome" in show_output
+    monkeypatch.setenv("DEWEY_CONFIG", str(config_path))
+    assert _invoke(["config", "path"]) == 0
+    assert str(config_path) in capsys.readouterr().out
 
 
 def test_config_template_bytes_are_fresh() -> None:
@@ -217,6 +214,53 @@ def test_config_template_does_not_materialize_shell_aws_profile(
     template = build_default_config_template().decode("utf-8")
 
     assert 'profile: ""' in template
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_prepare_pool_rule_evaluator_output(monkeypatch, tmp_path, capsys, json_mode) -> None:
+    from dewey_service.pool_rule_evaluator import SUBJECT, TOKEN_PREFIX
+
+    source = tmp_path / "active.yaml"
+    source.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("dewey_service.cli.config_extra.get_config_file_path", lambda: source)
+    destination = tmp_path / "prepared.yaml"
+    token = tmp_path / "token"
+    tenant = str(uuid4())
+    args = ["--json"] if json_mode else []
+    exit_code = _invoke(
+        args
+        + [
+            "config",
+            "prepare-pool-rule-evaluator",
+            "--destination",
+            str(destination),
+            "--token-file",
+            str(token),
+            "--tenant-id",
+            tenant,
+            "--approval-euid",
+            "approval",
+            "--approval-revision",
+            "approved",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert token.read_text().startswith(TOKEN_PREFIX)
+    assert "pool_rule_evaluator_grant" in destination.read_text()
+    assert TOKEN_PREFIX not in captured.out + captured.err
+    assert "token_sha256" not in captured.out + captured.err
+    if json_mode:
+        assert json.loads(captured.out) == {
+            "subject": SUBJECT,
+            "tenant_id": tenant,
+            "approval_euid": "approval",
+            "approval_revision": "approved",
+            "upload_namespace": f"pool-rule-evaluations/{tenant}",
+            "general_api_grant": False,
+        }
+    else:
+        assert "Prepared pool-rule evaluator configuration." in captured.out
 
 
 def test_config_set_artifact_bucket(monkeypatch, tmp_path: Path, capsys) -> None:

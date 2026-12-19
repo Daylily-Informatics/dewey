@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 from daylily_tapdb.web import (
     DagV2Limits,
@@ -11,8 +13,10 @@ from daylily_tapdb.web import (
     create_tapdb_gui_app,
     mount_tapdb_dag_surfaces,
 )
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.routing import Match, Mount
+from starlette.types import Scope
 
 from dewey_service.audit import human_issuer
 from dewey_service.auth import (
@@ -20,7 +24,6 @@ from dewey_service.auth import (
     require_session_or_api_auth,
     require_ui_session,
 )
-from dewey_service.dag_auth import dedicated_dag_actor
 from dewey_service.integrations.tapdb_runtime import (
     _resolve_tapdb_config_path,
     ensure_tapdb_version,
@@ -84,7 +87,18 @@ def build_tapdb_host_bridge(settings: Settings) -> TapdbHostBridge:
             TapdbHostNavLink(label="Admin", href="/admin"),
         ),
         extra_stylesheets=("/static/tapdb-embedded.css",),
-        extra_context=lambda _request: {"dewey_embedded": True, "deployment": settings.deployment},
+        template_override_dirs=(Path(__file__).resolve().parents[1] / "templates" / "tapdb",),
+        extra_context=lambda _request: {
+            "dewey_embedded": True,
+            "deployment": settings.deployment,
+            "font_static_root": "/static",
+            "font_preferences_path": "/api/v1/me/preferences",
+            "account_preferences_url": urljoin(
+                settings.external_broker_login_url, "/account/preferences"
+            )
+            if settings.auth_mode == "external_broker"
+            else "",
+        },
     )
 
 
@@ -98,9 +112,8 @@ def build_dag_auth_dependency(settings: Settings):
         request: Request,
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
     ) -> dict[str, str]:
-        token = str(credentials.credentials or "") if credentials else ""
-        reader = dedicated_dag_actor(request, settings, token)
-        if reader is not None:
+        reader = getattr(request.state, "dag_reader", None)
+        if reader is not None and settings.dag_read_tapdb_config is None:
             return reader
 
         authenticated = regular_auth(request, credentials)
@@ -117,22 +130,46 @@ def build_dag_auth_dependency(settings: Settings):
     return require_dag_actor
 
 
+class _DagReaderMount(Mount):
+    """Select the reader's native router only for an admitted canonical DAG GET."""
+
+    def matches(self, scope: Scope):
+        if scope.get("state", {}).get("dag_reader") is None:
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
+async def _reader_actor(request: Request) -> dict[str, str]:
+    # RegistryPrincipalMiddleware authenticates the bearer and checks method and path.
+    return request.state.dag_reader
+
+
+def _mount_dag(app: FastAPI, config_path: str, auth_dependency) -> None:
+    mount = mount_tapdb_dag_surfaces(
+        app,
+        config_path=config_path,
+        service_id="dewey",
+        display_name="Dewey",
+        auth_dependency=auth_dependency,
+        limits=DagV2Limits(max_depth=6, max_nodes=500, max_search_page_size=100),
+    )
+    if not mount.mounted:
+        raise RuntimeError(f"Dewey DAG v2 unavailable: {mount.reason}: {mount.diagnostic}")
+
+
 def mount_tapdb_surfaces(app, *, settings: Settings) -> bool:
     """Mount both required surfaces or fail startup without a partial-capability fallback."""
     ensure_tapdb_version()
     config_path = resolve_tapdb_config_path(settings)
     bridge = build_tapdb_host_bridge(settings)
     gui_app = create_tapdb_gui_app(config_path=config_path, host_bridge=bridge)
-    mount = mount_tapdb_dag_surfaces(
-        app,
-        config_path=config_path,
-        service_id="dewey",
-        display_name="Dewey",
-        auth_dependency=build_dag_auth_dependency(settings),
-        limits=DagV2Limits(max_depth=6, max_nodes=500, max_search_page_size=100),
-    )
-    if not mount.mounted:
-        raise RuntimeError(f"Dewey DAG v2 unavailable: {mount.reason}: {mount.diagnostic}")
+    _mount_dag(app, config_path, build_dag_auth_dependency(settings))
+    if settings.dag_read_tapdb_config is not None:
+        # Each native mount binds one immutable config. Route the admitted reader
+        # before the main mount without changing process-wide TapDB context.
+        reader = FastAPI(openapi_url=None)
+        _mount_dag(reader, settings.dag_read_tapdb_config, _reader_actor)
+        app.router.routes.insert(0, _DagReaderMount("", app=reader.router, name="dag_reader"))
     app.mount("/tapdb", gui_app)
     app.state.tapdb_host_bridge = bridge
     app.state.tapdb_embedded = True

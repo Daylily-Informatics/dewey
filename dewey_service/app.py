@@ -8,11 +8,11 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic, time_ns
 from typing import Any, Literal
-from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -46,20 +46,23 @@ from dewey_service.audit import (
 from dewey_service.auth import (
     build_browser_login_href,
     build_cognito_logout_url,
-    build_web_session_config,
     clear_ui_session,
     complete_browser_login,
     complete_external_broker_login,
-    configure_session_middleware,
     generate_state,
     has_ui_session,
-    load_session_principal,
     require_api_auth,
     require_observability_access,
     require_session_or_api_auth,
     require_ui_admin_session,
     require_ui_session,
     start_browser_login,
+)
+from dewey_service.browser_identity import (
+    build_web_session_config,
+    cancel_broker_attempts,
+    configure_session_middleware,
+    load_session_principal,
 )
 from dewey_service.cloudfront import CloudFrontShareSigner
 from dewey_service.defaults import AWS_PROFILE_REQUIRED_MESSAGE, resolve_aws_profile
@@ -68,13 +71,11 @@ from dewey_service.domain_access import (
     build_trusted_hosts,
     is_allowed_origin,
 )
-from dewey_service.integrations.tapdb_ui import (
-    dewey_tapdb_obs_services_fragment,
-    mount_tapdb_surfaces,
-)
+from dewey_service.integrations.tapdb_ui import mount_tapdb_surfaces
 from dewey_service.literature import LiteratureUnavailableError, MetapubAdapter, ViewerContext
 from dewey_service.observability import (
     DeweyObservabilityStore,
+    build_anomaly_inventory_payload,
     build_api_health_payload,
     build_auth_health_payload,
     build_db_health_payload,
@@ -84,16 +85,21 @@ from dewey_service.observability import (
     build_my_health_payload,
     build_obs_services_payload,
     build_readyz_payload,
+    documentation,
     hash_identifier,
     probe_database,
     route_template_from_request,
 )
 from dewey_service.qeo_package_contract import PackageRegistration, ResolveMultiqcRequest
 from dewey_service.qeo_resolver_auth import require_qeo_resolver_auth
-from dewey_service.rbac import Role, profile_has_role
-from dewey_service.registration_contracts import (
-    AnalysisArtifactSetRegistrationRequest,
+from dewey_service.qeo_source import (
+    QeoEvidenceReferenceRequest,
+    QeoSourceRequest,
+    ensure_source,
+    link_evidence,
+    require_qeo_source_auth,
 )
+from dewey_service.rbac import Role, profile_has_role
 from dewey_service.sequencer_run_contracts import (
     AnalysisResultsRegistrationRequest,
     SequencerRunRegistrationRequest,
@@ -109,6 +115,7 @@ from dewey_service.settings import (
 )
 from dewey_service.storage import S3StorageClient, StorageObjectNotFoundError
 from dewey_service.tapdb_backend import TapDBBackend
+from dewey_service.ui_errors import access_error_response, standalone_error_response
 from dewey_service.ui_metadata import resolve_git_metadata, resolve_package_version
 
 
@@ -236,6 +243,7 @@ class ShareCreateRequest(BaseModel):
     denied_emails: list[str] = Field(default_factory=list)
     audience: Literal["recipients", "public_registered"] = "recipients"
     content_mode: Literal["download", "www"] = "download"
+    read_mode: Literal["follow", "warn", "locked"] | None = None
     report_entrypoint: str | None = None
     report_bundle_root: str = ""
 
@@ -277,6 +285,14 @@ class ArtifactStorageLockRequest(BaseModel):
     retain_until: str
 
 
+class UrsaRegistrationOwner(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    execution_euid: str = Field(min_length=1, pattern=r"^[a-zA-Z0-9-]+$")
+    request_euid: str = Field(min_length=1, pattern=r"^[a-zA-Z0-9-]+$")
+    claim_proof: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class ExternalObjectCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -286,6 +302,7 @@ class ExternalObjectCreateRequest(BaseModel):
     external_uri: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     reference_target: dict[str, Any] | None = None
+    registration_owner: UrsaRegistrationOwner | None = None
 
 
 class ExternalObjectRelationCreateRequest(BaseModel):
@@ -401,7 +418,7 @@ def _access_log_payload(
 
 
 def _emit_access_log(payload: dict[str, object], *, level: int = logging.INFO) -> None:
-    logging.getLogger("lsmc.access").log(
+    logging.getLogger("daylily.access").log(
         level,
         json.dumps(payload, sort_keys=True, separators=(",", ":")),
         extra=payload,
@@ -458,11 +475,6 @@ def create_app(
             literature_adapter=literature_adapter,
             literature_allowed_domains=settings.literature_allowed_domains,
             literature_request_timeout_seconds=settings.literature_request_timeout_seconds,
-            qeo_ingest_url=settings.qeo_ingest_url,
-            qeo_api_token=settings.qeo_api_token,
-            qeo_consumer_group=settings.qeo_consumer_group,
-            qeo_timeout_seconds=settings.qeo_timeout_seconds,
-            qeo_ca_bundle_path=settings.qeo_ca_bundle_path,
             cloudfront_signer=cloudfront_signer,
             requester_pays_buckets=set(settings.requester_pays_buckets),
             share_approved_origins=list(settings.share_approved_origins),
@@ -471,48 +483,53 @@ def create_app(
         )
         service.verify_existing()
 
+    from dewey_service.bucket_snapshot import BucketSnapshot
+
+    bucket_snapshot = BucketSnapshot(service, settings)
+
     @asynccontextmanager
     async def lifespan(app):
+        import asyncio
+
+        from daylily_tapdb.web.runtime import dispose_all_runtime_engines
+
+        from dewey_service.atlas_scan_ocr import drain
         from dewey_service.recipient_identity import close_recipient_client
 
+        # Recover committed OCR requests orphaned by a previous process exit.
+        recovery = asyncio.create_task(run_in_threadpool(drain, service, settings))
+        cache_task = (
+            asyncio.create_task(bucket_snapshot.maintain()) if bucket_snapshot.bucket else None
+        )
         try:
             yield
         finally:
-            await run_in_threadpool(close_recipient_client, settings)
+            if cache_task is not None:
+                cache_task.cancel()
+                await asyncio.gather(cache_task, return_exceptions=True)
+            try:
+                await recovery
+            finally:
+                await run_in_threadpool(close_recipient_client, settings)
+                await run_in_threadpool(dispose_all_runtime_engines)
 
     app = FastAPI(
         title="Dewey Artifact Service",
         lifespan=lifespan,
         version=resolve_package_version(),
-        description="Canonical artifact registry and resolver for LSMC",
+        description="Canonical artifact registry and resolver for DAYLILY",
     )
     app.state.settings = settings
     app.state.service = service
+    service.private_download_origin = settings.share_application_origin
+    from dewey_service.private_download import attach_private_download
+
+    attach_private_download(app, service)
     app.state.observability = DeweyObservabilityStore(settings, version=app.version)
     app.state.git_metadata = resolve_git_metadata(Path(__file__).resolve().parents[1])
     backend = getattr(service, "backend", None)
     if backend is not None and hasattr(backend, "observability"):
         backend.observability = app.state.observability
-    app.add_middleware(
-        TrustedHostMiddleware,
-        allowed_hosts=build_trusted_hosts(
-            allow_local=allow_local_domain_access,
-            additional_hosts=configured_allowed_hosts,
-        ),
-    )
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[],
-        allow_origin_regex=build_allowed_origin_regex(
-            allow_local=allow_local_domain_access,
-            additional_hosts=configured_allowed_hosts,
-            excluded_host_suffix=settings.share_content_host_suffix,
-        ),
-        allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "OPTIONS"],
-        allow_headers=["*"],
-    )
-
     web_session_config = build_web_session_config(settings=settings)
     app.state.web_session_config = web_session_config
     app.state.server_instance_id = web_session_config.server_instance_id
@@ -521,6 +538,28 @@ def create_app(
     app.add_middleware(RegistryPrincipalMiddleware)
     configure_session_middleware(app, web_session_config)
 
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[],
+        allow_origin_regex=build_allowed_origin_regex(
+            allow_local=allow_local_domain_access,
+            additional_hosts=configured_allowed_hosts,
+            approved_suffixes=settings.network_allowed_domain_suffixes,
+            excluded_host_suffix=settings.share_content_host_suffix,
+        ),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "OPTIONS"],
+        allow_headers=["*"],
+    )
+
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=build_trusted_hosts(
+            allow_local=allow_local_domain_access,
+            additional_hosts=configured_allowed_hosts,
+            approved_suffixes=settings.network_allowed_domain_suffixes,
+        ),
+    )
     templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 
     def _static_url(path: str) -> str:
@@ -529,12 +568,25 @@ def create_app(
         return f"/static/{clean}{separator}v={time_ns()}"
 
     templates.env.globals["static_url"] = _static_url
+    if settings.auth_mode == "external_broker":
+        templates.env.globals["account_preferences_url"] = urljoin(
+            settings.external_broker_login_url, "/account/preferences"
+        )
     from dewey_service.registry_api import attach_registry_api
 
     attach_registry_api(app, templates=templates)
+    from dewey_service.cost_reports import attach_cost_reports
+
+    attach_cost_reports(app, service, settings, templates, bucket_snapshot)
     from dewey_service.annotation_api import attach_annotation_api
 
     attach_annotation_api(app)
+    from dewey_service.atlas_documents import attach_atlas_documents
+
+    attach_atlas_documents(app)
+    from dewey_service.atlas_commercial_delivery import attach_atlas_commercial_delivery
+
+    attach_atlas_commercial_delivery(app)
     static_dir = Path(__file__).resolve().parent / "static"
     if static_dir.exists():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -542,17 +594,7 @@ def create_app(
     from dewey_service.labcore_owner_api import attach_labcore_owner_api
 
     attach_labcore_owner_api(app, settings=settings)
-    tapdb_embedded = mount_tapdb_surfaces(app, settings=settings)
-    if tapdb_embedded:
-        fragment = dewey_tapdb_obs_services_fragment(app)
-        app.state.observability.add_obs_services_fragment(
-            endpoints=list(fragment.get("endpoints") or []),
-            extensions=list(fragment.get("extensions") or []),
-            capabilities=list(fragment.get("capabilities") or []),
-            external_ref_models=list(fragment.get("external_ref_models") or []),
-            contract_version=str(fragment["contract_version"]),
-            dag_v2=fragment["dag_v2"],
-        )
+    mount_tapdb_surfaces(app, settings=settings)
 
     from dewey_service.registry_access import principal as managed_share_auth_dep
 
@@ -561,10 +603,15 @@ def create_app(
     session_or_api_auth_dep = require_session_or_api_auth(settings)
     theme_names = {"original", "light", "dark", "ssf", "viridis", "viridis-dark"}
 
-    def _broker_preferences_contract(email: str) -> tuple[str, dict[str, str]]:
-        raw_url = str(os.environ.get("LSMC_AUTH_BROKER_USER_PREFERENCES_URL") or "").strip()
-        token = str(os.environ.get("LSMC_AUTH_BROKER_SERVICE_TOKEN") or "").strip()
-        service_id = str(os.environ.get("LSMC_AUTH_BROKER_SERVICE_ID") or "dewey").strip()
+    def _broker_preferences_contract(
+        request: Request, profile: dict[str, Any]
+    ) -> tuple[str, dict[str, str]]:
+        email = str(profile.get("email") or "").strip()
+        if not email:
+            raise HTTPException(status_code=400, detail="Authenticated user email is required")
+        raw_url = str(os.environ.get("DAYLILY_AUTH_BROKER_USER_PREFERENCES_URL") or "").strip()
+        token = str(os.environ.get("DAYLILY_AUTH_BROKER_SERVICE_TOKEN") or "").strip()
+        service_id = str(os.environ.get("DAYLILY_AUTH_BROKER_SERVICE_ID") or "dewey").strip()
         if not raw_url:
             raise HTTPException(
                 status_code=503,
@@ -590,7 +637,7 @@ def create_app(
             )
         allowed_hosts = {
             host.strip().lower()
-            for host in str(os.environ.get("LSMC_AUTH_BROKER_ALLOWED_HOSTS") or "").split(",")
+            for host in str(os.environ.get("DAYLILY_AUTH_BROKER_ALLOWED_HOSTS") or "").split(",")
             if host.strip()
         }
         login_url_host = urlsplit(str(settings.external_broker_login_url or "")).hostname
@@ -603,10 +650,11 @@ def create_app(
             )
         path = parsed.path.replace("{email}", quote(email, safe=""))
         url = urlunsplit(("https", parsed.netloc, path, parsed.query, ""))
-        return url, {
-            "Authorization": f"Bearer {token}",
-            "X-LSMC-Service-ID": service_id,
-        }
+        headers = {"Authorization": f"Bearer {token}", "X-DAYLILY-Service-ID": service_id}
+        if request.state.auth_mode == "external_broker":
+            # require_ui_session has matched the signed subject to the canonical broker account.
+            headers["X-DAYLILY-Preference-Subject"] = profile["sub"]
+        return url, headers
 
     def _template_context(**kwargs: Any) -> dict[str, Any]:
         context = {
@@ -628,9 +676,9 @@ def create_app(
         title: str = "Dewey Access Login",
         description: str = "Canonical artifact intake, lifecycle, sharing, and search for Dewey users and admins.",
         card_title: str = "Sign In",
-        card_copy: str = "Continue through the shared LSMC login to access the Dewey console.",
+        card_copy: str = "Continue through the shared DAYLILY login to access the Dewey console.",
         primary_href: str = "/auth/login",
-        primary_label: str = "Continue with LSMC Login",
+        primary_label: str = "Continue with DAYLILY Login",
         error_message: str = "",
         status_code: int = 200,
     ) -> tuple[dict[str, Any], int]:
@@ -661,68 +709,6 @@ def create_app(
 
     def _viewer_context(profile: dict[str, Any]) -> ViewerContext:
         return ViewerContext.from_operator_profile(profile)
-
-    def _parse_share_duration_days(value: Any) -> float:
-        raw = str(value or "").strip()
-        if not raw:
-            raise ValueError("share duration days is required")
-        try:
-            days = float(raw)
-        except ValueError as exc:
-            raise ValueError("share duration days must be a number") from exc
-        if days <= 0 or days > 365.0:
-            raise ValueError("share duration days must be greater than 0 and at most 365.0")
-        return days
-
-    def _share_duration_to_seconds(days: float) -> int:
-        return max(60, int(days * 86400))
-
-    def _share_list_context(
-        *,
-        profile: dict[str, Any],
-        share_message: dict[str, Any] | None = None,
-        share_form: dict[str, Any] | None = None,
-        share_root_form: dict[str, Any] | None = None,
-        share_subset_form: dict[str, Any] | None = None,
-        selected_share: dict[str, Any] | None = None,
-        share_audit: dict[str, Any] | None = None,
-        access_package: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return _template_context(
-            profile=profile,
-            is_admin=_is_admin(profile),
-            shares=service.list_shares(limit=500),
-            share_roots=service.list_share_roots(limit=500),
-            share_message=share_message,
-            share_form=share_form or {},
-            share_root_form=share_root_form or {},
-            share_subset_form=share_subset_form or {},
-            selected_share=selected_share,
-            share_audit=share_audit or {},
-            access_package=access_package,
-        )
-
-    def _share_form_targets(values: dict[str, Any]) -> list[dict[str, Any]]:
-        raw_targets = str(values.get("targets_json") or "").strip()
-        if not raw_targets:
-            return []
-        try:
-            parsed = json.loads(raw_targets)
-        except json.JSONDecodeError as exc:
-            raise ValueError("targets_json must be a JSON array") from exc
-        if not isinstance(parsed, list):
-            raise ValueError("targets_json must be a JSON array")
-        targets: list[dict[str, Any]] = []
-        for index, item in enumerate(parsed, start=1):
-            if not isinstance(item, dict):
-                raise ValueError(f"targets_json[{index}] must be an object")
-            targets.append(
-                {
-                    "target_kind": str(item.get("target_kind") or "").strip(),
-                    "target_euid": str(item.get("target_euid") or "").strip(),
-                }
-            )
-        return targets
 
     def _configured_external_reference_targets() -> list[dict[str, Any]]:
         raw_targets = settings.external_reference_targets
@@ -785,7 +771,12 @@ def create_app(
         return targets
 
     async def _validate_external_reference_euid(
-        euid: str, *, expected_service_id: str | None = None
+        euid: str,
+        *,
+        expected_service_id: str | None = None,
+        expected_object_type: str | None = None,
+        registration_owner: UrsaRegistrationOwner | None = None,
+        tenant_id: str | None = None,
     ) -> dict[str, Any]:
         requested_euid = str(euid or "").strip()
         if not requested_euid:
@@ -820,7 +811,32 @@ def create_app(
                             f"{target['service_id']}: native manifest rejected: {reason.value}"
                         )
                         continue
-                    response = await client.get(url, headers=target["headers"])
+                    if registration_owner is None:
+                        response = await client.get(url, headers=target["headers"])
+                    else:
+                        if (
+                            target["service_id"] != "ursa"
+                            or expected_object_type
+                            not in {"analysis", "analysis_execution", "analysis_unit"}
+                            or tenant_id is None
+                        ):
+                            raise ValueError(
+                                "Registration owner receipts require an exact Ursa workflow identity"
+                            )
+                        path = (
+                            f"/api/v3/analysis-executions/{registration_owner.execution_euid}/"
+                            f"artifact-registration/{registration_owner.request_euid}/owner-receipt"
+                        )
+                        response = await client.post(
+                            target["base_url"] + path,
+                            headers=target["headers"],
+                            json={
+                                "target_euid": requested_euid,
+                                "target_kind": expected_object_type,
+                                "tenant_id": tenant_id,
+                                "claim_proof": registration_owner.claim_proof,
+                            },
+                        )
             except httpx.HTTPError as exc:
                 errors.append(f"{target['service_id']}: {exc}")
                 continue
@@ -846,6 +862,12 @@ def create_app(
             if "tenant_id" not in payload:
                 errors.append(f"{target['service_id']}: native target tenant scope is missing")
                 continue
+            owner_version = payload.get("euid_spec_version")
+            if not isinstance(owner_version, str) or not owner_version:
+                errors.append(
+                    f"{target['service_id']}: native target EUID specification is missing"
+                )
+                continue
             owner_tenant = payload["tenant_id"]
             if owner_tenant is not None:
                 try:
@@ -856,7 +878,9 @@ def create_app(
                     continue
             from dewey_service.integrations.tapdb_external_references import owner_business_kind
 
-            business_kind = owner_business_kind(target["service_id"], payload)
+            business_kind = owner_business_kind(
+                target["service_id"], payload, expected_kind=expected_object_type
+            )
             detail_url = target["detail_url_template"].replace("{euid}", encoded)
             matches.append(
                 {
@@ -865,6 +889,7 @@ def create_app(
                     "external_uri": detail_url,
                     "external_object_type": business_kind,
                     "target_tenant_id": owner_tenant,
+                    "target_euid_spec_version": owner_version,
                     "label": payload.get("display_label") or peer_euid,
                     "source_payload": payload,
                     "base_url": target["base_url"],
@@ -1321,11 +1346,6 @@ def create_app(
             _template_context(
                 profile=profile,
                 artifact=artifact,
-                artifact_shares=service.list_shares(
-                    target_kind="artifact_object",
-                    target_euid=artifact["artifact_euid"],
-                    limit=20,
-                ),
                 artifact_external_relations=service.list_external_object_relations(
                     target_type="artifact",
                     target_euid=artifact["artifact_euid"],
@@ -1401,9 +1421,10 @@ def create_app(
             origin,
             allow_local=allow_local_domain_access,
             additional_hosts=configured_allowed_hosts,
+            approved_suffixes=settings.network_allowed_domain_suffixes,
             excluded_host_suffix=settings.share_content_host_suffix,
         ):
-            return HTMLResponse(status_code=403, content="Origin not allowed")
+            return standalone_error_response(request, "Origin not allowed", status_code=403)
         return await call_next(request)
 
     @app.middleware("http")
@@ -1459,15 +1480,17 @@ def create_app(
 
     @app.exception_handler(DeweyNotFoundError)
     async def _not_found_handler(_request: Request, exc: DeweyNotFoundError):
+        # KeyError.__str__ adds repr quotes to a single message.
+        detail = str(exc.args[0]) if len(exc.args) == 1 else str(exc)
         if _request.url.path.startswith("/api/"):
-            return JSONResponse(status_code=404, content={"detail": str(exc)})
-        return HTMLResponse(status_code=404, content=str(exc))
+            return JSONResponse(status_code=404, content={"detail": detail})
+        return standalone_error_response(_request, detail, status_code=404)
 
     @app.exception_handler(LiteratureUnavailableError)
     async def _literature_unavailable_handler(_request: Request, exc: LiteratureUnavailableError):
         if _request.url.path.startswith("/api/"):
             return JSONResponse(status_code=503, content={"detail": str(exc)})
-        return HTMLResponse(status_code=503, content=str(exc))
+        return standalone_error_response(_request, str(exc), status_code=503)
 
     @app.exception_handler(HTTPException)
     async def _http_exception_handler(request: Request, exc: HTTPException):
@@ -1486,12 +1509,14 @@ def create_app(
                 )
         if request.url.path.startswith("/api/"):
             return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail or ""})
-        return HTMLResponse(status_code=exc.status_code, content=exc.detail or "")
+        return standalone_error_response(request, exc.detail, status_code=exc.status_code)
 
     @app.get("/", include_in_schema=False)
     async def root(request: Request):
         actor = getattr(request.state, "registry_principal", None)
-        if actor is not None and actor.recipient_only:
+        if getattr(request.state, "public_recipient", False) or (
+            actor is not None and actor.recipient_only
+        ):
             from dewey_service.recipient_api import recipient_home
 
             return recipient_home(request, templates)
@@ -1511,7 +1536,12 @@ def create_app(
         next_path: str = Query("/ui", alias="next"),
     ) -> RedirectResponse:
         try:
-            return start_browser_login(request, web_session_config, next_path=next_path)
+            return await run_in_threadpool(
+                start_browser_login,
+                request,
+                web_session_config,
+                next_path=next_path,
+            )
         except ValueError:
             reason = (
                 "external_broker_misconfigured"
@@ -1532,10 +1562,10 @@ def create_app(
             state=state,
         )
 
-    @app.get("/auth/lsmc/callback", include_in_schema=False)
+    @app.get("/auth/daylily/callback", include_in_schema=False)
     async def external_broker_callback(
         request: Request, code: str = "", state: str = ""
-    ) -> RedirectResponse:
+    ) -> Response:
         return await complete_external_broker_login(
             request,
             web_session_config,
@@ -1593,15 +1623,128 @@ def create_app(
         )
         return templates.TemplateResponse(request, "login.html", context, status_code=status_code)
 
-    async def _logout_response(request: Request) -> RedirectResponse:
-        session_principal = load_session_principal(request)
+    def _staff_logout_page(request: Request, *, status_code: int = 200) -> HTMLResponse:
+        retry = "pending_staff_logout" in request.session
+        context, _ = _auth_template_context(
+            badge="Dewey",
+            title="Sign-out incomplete" if retry else "Sign out of Dewey?",
+            description=(
+                "This browser's local Dewey sign-in has been cleared. "
+                "DAYLILY Login has not confirmed that the service session ended."
+                if retry
+                else "Other services and browsers will stay signed in."
+            ),
+            card_title="End this Dewey session",
+            card_copy=(
+                "Retry now or manage your sessions in DAYLILY Login."
+                if retry
+                else "This action ends your current Dewey session only."
+            ),
+            primary_label="Retry sign-out" if retry else "Sign out of Dewey",
+        )
+        context["staff_logout"] = True
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            context,
+            status_code=status_code,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/signed-out", include_in_schema=False, response_class=HTMLResponse)
+    async def signed_out(request: Request):
+        if "pending_staff_logout" in request.session:
+            return _staff_logout_page(request)
+        if load_session_principal(request) is not None:
+            return RedirectResponse("/ui", status_code=303)
+        context, _ = _auth_template_context(
+            badge="Dewey",
+            title="Signed out of Dewey",
+            description="Other Dayhoff services have their own sessions.",
+            card_title="Return to Dewey",
+            card_copy="Choose Sign in to Dewey to start a new session.",
+            primary_label="Sign in to Dewey",
+        )
+        return templates.TemplateResponse(
+            request, "login.html", context, headers={"Cache-Control": "no-store"}
+        )
+
+    async def _logout_response(request: Request) -> Response:
+        principal = load_session_principal(request)
+        if (
+            settings.auth_mode == "external_broker"
+            and principal is None
+            and getattr(request.state, "public_recipient", False)
+        ):
+            # An absent cookie cannot authorize signing out of a shared provider.
+            response = RedirectResponse("/login", status_code=303)
+            cancel_broker_attempts(request, response)
+            web_session_config.browser.logout(request, response)
+            return response
+        staff = settings.auth_mode == "external_broker" and (
+            principal is None or not principal.app_context.get("recipient_only")
+        )
+        if staff and request.method == "GET":
+            return _staff_logout_page(request)
+        if staff and request.headers.get("origin") != urljoin(
+            settings.external_broker_callback_url, "/"
+        ).rstrip("/"):
+            raise HTTPException(403, "Use the sign-out form on Dewey")
+        try:
+            response = await _logout_redirect(request, principal, staff=staff)
+        except HTTPException as exc:
+            if settings.auth_mode != "external_broker":
+                raise
+            # Retain the signed revocation target for retry, but never allow an
+            # outstanding sign-in to undo this explicit logout.
+            response = access_error_response(
+                request,
+                exc.detail,
+                status_code=exc.status_code,
+                headers={"Cache-Control": "no-store"},
+            )
+            cancel_broker_attempts(request, response)
+            return response
+        if settings.auth_mode == "external_broker":
+            cancel_broker_attempts(request, response)
+        web_session_config.browser.logout(request, response)
+        return response
+
+    async def _logout_redirect(request: Request, session_principal, *, staff: bool) -> Response:
         binding = (
             session_principal.app_context.get("recipient_identity")
             if session_principal is not None
             else None
         )
-        clear_ui_session(request)
+        pending = request.session.get("pending_staff_logout")
+        await run_in_threadpool(clear_ui_session, request)
         request.session.clear()
+        if staff:
+            # Only Login owns the child and its linked browser grant. Never send
+            # a staff logout to the shared provider, even with a stale cookie.
+            if session_principal is not None:
+                pending = {
+                    "child": session_principal.app_context.get("staff_session"),
+                    "subject": session_principal.user_sub,
+                }
+            if pending is not None:
+                from dewey_service.staff_session import revoke_staff_session
+
+                try:
+                    await run_in_threadpool(
+                        revoke_staff_session,
+                        settings,
+                        pending["child"],
+                        subject=pending["subject"],
+                    )
+                except HTTPException as exc:
+                    # The signed, short-lived flow cookie can only retry this
+                    # revocation. It can never authenticate a protected request.
+                    request.session["pending_staff_logout"] = pending
+                    return _staff_logout_page(request, status_code=exc.status_code)
+            return RedirectResponse("/signed-out", status_code=303)
+        if pending is not None:
+            request.session["pending_staff_logout"] = pending
         if isinstance(binding, dict) and binding.get("kind") == "browser":
             from dewey_service.recipient_identity import revoke_recipient_identity
 
@@ -1633,15 +1776,15 @@ def create_app(
         return RedirectResponse(url=logout_url, status_code=status.HTTP_303_SEE_OTHER)
 
     @app.get("/auth/logout", include_in_schema=False)
-    async def auth_logout_get(request: Request) -> RedirectResponse:
+    async def auth_logout_get(request: Request) -> Response:
         return await _logout_response(request)
 
     @app.post("/auth/logout", include_in_schema=False)
-    async def auth_logout_post(request: Request) -> RedirectResponse:
+    async def auth_logout_post(request: Request) -> Response:
         return await _logout_response(request)
 
     @app.post("/logout", include_in_schema=False)
-    async def logout(request: Request) -> RedirectResponse:
+    async def logout(request: Request) -> Response:
         return await _logout_response(request)
 
     @app.get("/logout", include_in_schema=False)
@@ -1655,14 +1798,12 @@ def create_app(
             started_at=app.state.observability.started_at,
         )
 
+    def observe_database():
+        return app.state.observability.record_db_probe(**probe_database(service))
+
     @app.get("/readyz")
     def readyz(request: Request) -> JSONResponse:
-        probe = probe_database(service)
-        app.state.observability.record_db_probe(
-            status=str(probe["status"]),
-            latency_ms=float(probe["latency_ms"]),
-            detail=str(probe["detail"]),
-        )
+        probe = observe_database()
         ready = str(probe.get("status") or "") == "ok"
         sharing_ready = service.sharing_upgrade_ready() if ready else False
         ready = ready and sharing_ready
@@ -1678,18 +1819,16 @@ def create_app(
         return JSONResponse(status_code=200 if ready else 503, content=payload)
 
     @app.get("/health")
-    async def health(
+    def health(
         request: Request,
         _auth: dict[str, Any] = Depends(observability_auth_dep),
     ) -> dict[str, Any]:
-        latest_db = app.state.observability.latest_db_probe()
-        projection = app.state.observability.projection(
-            observed_at=(latest_db or {}).get("observed_at")
-        )
+        database = observe_database()
+        store = app.state.observability
         return build_health_payload(
             request,
-            projection=projection,
-            health_snapshot=app.state.observability.health_snapshot(),
+            projection=store.projection(observed_at=database["observed_at"]),
+            health_snapshot=store.health_snapshot(database=database),
         )
 
     @app.get("/obs_services")
@@ -1697,8 +1836,15 @@ def create_app(
         request: Request,
         _auth: dict[str, Any] = Depends(observability_auth_dep),
     ) -> dict[str, Any]:
-        projection, snapshot = app.state.observability.obs_services_snapshot()
+        projection, snapshot = app.state.observability.obs_services_snapshot(app)
         return build_obs_services_payload(request, projection=projection, snapshot=snapshot)
+
+    @app.get("/obs_documentation")
+    async def obs_documentation(
+        _auth: dict[str, Any] = Depends(observability_auth_dep),
+    ) -> dict[str, Any]:
+        """Serve Dewey's release guide and definitions under the discovery grant."""
+        return documentation(app.state.observability.version)
 
     @app.get("/api_health")
     async def api_health(
@@ -1730,12 +1876,7 @@ def create_app(
         request: Request,
         _auth: dict[str, Any] = Depends(observability_auth_dep),
     ) -> dict[str, Any]:
-        probe = probe_database(service)
-        app.state.observability.record_db_probe(
-            status=str(probe["status"]),
-            latency_ms=float(probe["latency_ms"]),
-            detail=str(probe["detail"]),
-        )
+        observe_database()
         projection, payload = app.state.observability.db_health()
         return build_db_health_payload(request, projection=projection, db_health=payload)
 
@@ -1748,12 +1889,10 @@ def create_app(
 
     @app.get("/api/v1/me/preferences")
     async def current_user_preferences(
+        request: Request,
         profile: dict[str, Any] = Depends(require_ui_session),
     ) -> dict[str, Any]:
-        email = str(profile.get("email") or "").strip()
-        if not email:
-            raise HTTPException(status_code=400, detail="Authenticated user email is required")
-        url, headers = _broker_preferences_contract(email)
+        url, headers = _broker_preferences_contract(request, profile)
         async with httpx.AsyncClient(timeout=5.0) as client:
             response = await client.get(url, headers=headers)
         if response.status_code >= 400:
@@ -1765,9 +1904,6 @@ def create_app(
         request: Request,
         profile: dict[str, Any] = Depends(require_ui_session),
     ) -> dict[str, Any]:
-        email = str(profile.get("email") or "").strip()
-        if not email:
-            raise HTTPException(status_code=400, detail="Authenticated user email is required")
         payload = await request.json()
         theme = str(payload.get("theme") or "").strip()
         if theme and theme not in theme_names:
@@ -1784,7 +1920,7 @@ def create_app(
             forward_payload["theme"] = theme or None
         if service_themes is not None:
             forward_payload["service_themes"] = service_themes
-        url, headers = _broker_preferences_contract(email)
+        url, headers = _broker_preferences_contract(request, profile)
         async with httpx.AsyncClient(timeout=5.0) as client:
             response = await client.put(url, headers=headers, json=forward_payload)
             if response.status_code < 400:
@@ -1805,11 +1941,12 @@ def create_app(
         "/api/anomalies",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def list_anomalies(
+    def list_anomalies(
+        request: Request,
         limit: int = Query(default=200, ge=1, le=2000),
     ) -> dict[str, Any]:
-        rows = service.list_anomalies(limit=limit)
-        return {"items": rows, "total": len(rows)}
+        items, has_more = service.anomaly_inventory(limit=limit)
+        return build_anomaly_inventory_payload(request, items=items, has_more=has_more)
 
     @app.get(
         "/api/anomalies/{anomaly_id}",
@@ -1820,12 +1957,6 @@ def create_app(
             return service.get_anomaly(anomaly_id)
         except DeweyNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.get("/ui", include_in_schema=False)
-    async def ui_home(
-        request: Request, profile: dict[str, Any] = Depends(require_ui_session)
-    ) -> HTMLResponse:
-        return _ui_home_response(request, profile=profile)
 
     @app.post("/ui/register", include_in_schema=False)
     async def ui_quick_register(
@@ -1962,12 +2093,6 @@ def create_app(
             ),
         )
 
-    @app.get("/admin", include_in_schema=False)
-    async def admin_page(
-        request: Request, profile: dict[str, Any] = Depends(require_ui_admin_session)
-    ) -> HTMLResponse:
-        return _admin_page_response(request, profile=profile)
-
     @app.post("/admin/artifact-storage", include_in_schema=False)
     async def admin_update_artifact_storage(
         request: Request, profile: dict[str, Any] = Depends(require_ui_admin_session)
@@ -2005,7 +2130,7 @@ def create_app(
     async def observability_page(
         request: Request, profile: dict[str, Any] = Depends(require_ui_session)
     ) -> HTMLResponse:
-        obs_projection, obs_snapshot = app.state.observability.obs_services_snapshot()
+        obs_projection, obs_snapshot = app.state.observability.obs_services_snapshot(app)
         api_projection, api_families = app.state.observability.api_health()
         endpoint_projection, endpoint_page = app.state.observability.endpoint_health(
             offset=0,
@@ -2050,63 +2175,6 @@ def create_app(
             ),
         )
 
-    @app.get("/literature", include_in_schema=False)
-    async def literature_page(
-        request: Request, profile: dict[str, Any] = Depends(require_ui_session)
-    ) -> HTMLResponse:
-        viewer = _viewer_context(profile)
-        query = str(request.query_params.get("q") or "").strip()
-        page = int(request.query_params.get("page") or 1)
-        page_size = int(request.query_params.get("page_size") or 20)
-        result = {
-            "items": [],
-            "total": 0,
-            "page": page,
-            "page_size": page_size,
-            "has_more": False,
-            "timing_ms": 0,
-        }
-        if query:
-            result = service.search_literature(
-                viewer=viewer,
-                query=query,
-                page=page,
-                page_size=page_size,
-            )
-        elif service.literature is None:
-            raise LiteratureUnavailableError(
-                "Literature endpoints require metapub to be installed in the Dewey environment."
-            )
-        return templates.TemplateResponse(
-            request,
-            "literature.html",
-            _template_context(
-                profile=profile,
-                query=query,
-                result=result,
-                page_size=page_size,
-                is_admin=_is_admin(profile),
-            ),
-        )
-
-    @app.get("/search", include_in_schema=False)
-    def search_page(
-        request: Request, profile: dict[str, Any] = Depends(require_ui_session)
-    ) -> HTMLResponse:
-        form = _search_form_payload(request)
-        result = service.query_search_v2(form, viewer_context=_viewer_context(profile))
-        return templates.TemplateResponse(
-            request,
-            "search.html",
-            _template_context(
-                profile=profile,
-                form=form,
-                result=result,
-                export_payload_json=json.dumps(form),
-                is_admin=_is_admin(profile),
-            ),
-        )
-
     @app.get("/search/export", include_in_schema=False)
     def search_export_page(
         request: Request, profile: dict[str, Any] = Depends(require_ui_session)
@@ -2140,73 +2208,6 @@ def create_app(
             },
         )
 
-    @app.get("/artifacts", include_in_schema=False)
-    async def artifacts_page(
-        request: Request,
-        section: str | None = Query(default=None),
-        profile: dict[str, Any] = Depends(require_ui_session),
-    ) -> HTMLResponse:
-        return _artifact_page_response(
-            request,
-            profile=profile,
-            active_section=_normalize_artifact_section(section),
-        )
-
-    @app.get("/artifacts/dag", include_in_schema=False)
-    async def artifact_dag_page(
-        request: Request,
-        artifact_euid: str | None = Query(default=None),
-        root_uri: str | None = Query(default=None),
-        browse_limit: int = Query(default=200, ge=1, le=1000),
-        continuation_token: str | None = Query(default=None),
-        profile: dict[str, Any] = Depends(require_ui_session),
-    ) -> HTMLResponse:
-        browse_root_uri = str(root_uri or "").strip()
-        browse_result: dict[str, Any] | None = None
-        graph_result: dict[str, Any] | None = None
-        selected_artifact: dict[str, Any] | None = None
-        dag_message: dict[str, Any] | None = None
-        response_status = 200
-
-        try:
-            if artifact_euid:
-                selected_artifact = service.get_artifact(artifact_euid)
-                if not browse_root_uri:
-                    browse_root_uri = _browse_root_for_artifact(selected_artifact)
-                graph_result = service.get_artifact_graph(artifact_euid=artifact_euid, depth=4)
-
-            browse_root_uri = browse_root_uri or _default_browse_root_uri()
-            if browse_root_uri:
-                browse_result = service.browse_storage_prefix(
-                    root_uri=browse_root_uri,
-                    limit=browse_limit,
-                    continuation_token=continuation_token,
-                )
-                if graph_result is None and browse_result.get("current_artifact"):
-                    selected_artifact = browse_result["current_artifact"]
-                    graph_result = service.get_artifact_graph(
-                        artifact_euid=selected_artifact["artifact_euid"],
-                        depth=4,
-                    )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            dag_message = {"state": "error", "detail": str(exc)}
-            response_status = 400
-
-        return _artifact_dag_response(
-            request,
-            profile=profile,
-            browse_root_uri=browse_root_uri,
-            browse_limit=browse_limit,
-            browse_result=browse_result,
-            graph_result=graph_result,
-            selected_artifact=selected_artifact,
-            dag_message=dag_message,
-            continuation_token=continuation_token,
-            status_code=response_status,
-        )
-
     @app.get("/graph", include_in_schema=False)
     async def tapdb_graph_page(
         request: Request,
@@ -2218,15 +2219,6 @@ def create_app(
             tapdb_dag_configured=bool(getattr(app.state, "tapdb_configured", False)),
         )
         return templates.TemplateResponse(request, "tapdb_graph.html", context)
-
-    @app.get("/artifacts/euid/{artifact_euid}", include_in_schema=False)
-    async def artifact_detail_page(
-        request: Request,
-        artifact_euid: str,
-        profile: dict[str, Any] = Depends(require_ui_session),
-    ) -> HTMLResponse:
-        artifact = service.get_artifact(artifact_euid)
-        return _artifact_detail_response(request, profile=profile, artifact=artifact)
 
     @app.post(
         "/artifacts/euid/{artifact_euid}/external-reference/validate", include_in_schema=False
@@ -2285,6 +2277,7 @@ def create_app(
                 external_uri=candidate["external_uri"],
                 reference_target={
                     "kind": "tapdb_object",
+                    "target_euid_spec_version": candidate["target_euid_spec_version"],
                     **(
                         {"target_tenant_id": candidate["target_tenant_id"]}
                         if candidate["target_tenant_id"] is not None
@@ -2904,76 +2897,6 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="{archive_name}"'},
         )
 
-    @app.post("/artifacts/euid/{artifact_euid}/download", include_in_schema=False)
-    async def artifact_download_redirect(
-        request: Request,
-        artifact_euid: str,
-        profile: dict[str, Any] = Depends(require_ui_session),
-    ) -> Response:
-        artifact = service.get_artifact(artifact_euid)
-        form = await request.form()
-        try:
-            duration_days = _parse_share_duration_days(form.get("share_duration_days"))
-            actor_email = str(profile.get("email") or "").strip()
-            _, share = service.create_share(
-                target_kind="artifact_object",
-                target_euid=artifact_euid,
-                targets=[],
-                name=f"Direct download {artifact_euid}",
-                purpose="download",
-                owner_email=actor_email or None,
-                allowed_users=[actor_email] if actor_email else [],
-                allowed_domains=[],
-                allowed_groups=[],
-                delivery_modes=["presigned_s3"],
-                expires_at=None,
-                ttl_seconds=_share_duration_to_seconds(duration_days),
-                idempotency_key=_new_idempotency_key("ui-artifact-direct-download"),
-            )
-            payload = service.create_share_access_package(
-                share["share_euid"],
-                delivery_mode="presigned_s3",
-                actor_email=actor_email,
-                actor_groups=list(profile.get("groups") or []),
-                ip=request.client.host if request.client else None,
-                user_agent=request.headers.get("user-agent"),
-                signed_ttl_seconds=_share_duration_to_seconds(duration_days),
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            return _artifact_detail_response(
-                request,
-                profile=profile,
-                artifact=artifact,
-                detail_message={"state": "error", "detail": str(exc)},
-                status_code=400,
-            )
-        access_url = str(payload.get("signed_url") or payload.get("access_url") or "").strip()
-        if not access_url:
-            return _artifact_detail_response(
-                request,
-                profile=profile,
-                artifact=artifact,
-                detail_message={
-                    "state": "error",
-                    "detail": "Could not generate a presigned download URL for this artifact.",
-                },
-                status_code=400,
-            )
-        return RedirectResponse(url=access_url, status_code=status.HTTP_303_SEE_OTHER)
-
-    @app.get("/shares", include_in_schema=False)
-    async def shared_data_report(
-        request: Request,
-        profile: dict[str, Any] = Depends(require_ui_session),
-    ) -> HTMLResponse:
-        return templates.TemplateResponse(
-            request,
-            "shares.html",
-            _share_list_context(profile=profile),
-        )
-
     @app.get("/admin/shares", include_in_schema=False)
     async def admin_shares_report(
         request: Request,
@@ -2982,289 +2905,7 @@ def create_app(
         return templates.TemplateResponse(
             request,
             "shares.html",
-            _share_list_context(profile=profile),
-        )
-
-    @app.post("/shares/create", include_in_schema=False)
-    async def shares_create_page(
-        request: Request,
-        profile: dict[str, Any] = Depends(require_ui_session),
-    ) -> HTMLResponse:
-        form = await request.form()
-        values = _string_form_values(form)
-        delivery_modes = [
-            str(item).strip() for item in form.getlist("delivery_modes") if str(item).strip()
-        ]
-        try:
-            _, payload = service.create_share(
-                target_kind=str(values.get("target_kind") or "").strip(),
-                target_euid=str(values.get("target_euid") or "").strip() or None,
-                targets=_share_form_targets(values),
-                name=str(values.get("name") or "").strip() or None,
-                purpose=str(values.get("purpose") or "").strip() or None,
-                owner_email=str(values.get("owner_email") or "").strip()
-                or str(profile.get("email") or "").strip(),
-                allowed_users=split_csv(values.get("allowed_users")),
-                allowed_domains=split_csv(values.get("allowed_domains")),
-                allowed_groups=split_csv(values.get("allowed_groups")),
-                delivery_modes=delivery_modes,
-                expires_at=str(values.get("expires_at") or "").strip() or None,
-                ttl_seconds=int(values.get("ttl_seconds") or 0) or None,
-                idempotency_key=_new_idempotency_key("ui-share-create"),
-            )
-            return templates.TemplateResponse(
-                request,
-                "shares.html",
-                _share_list_context(
-                    profile=profile,
-                    share_message={"state": "ok", "detail": "Share created.", "share": payload},
-                    selected_share=payload,
-                    share_audit=service.list_share_audit(payload["share_euid"]),
-                ),
-                status_code=201,
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            return templates.TemplateResponse(
-                request,
-                "shares.html",
-                _share_list_context(
-                    profile=profile,
-                    share_message={"state": "error", "detail": str(exc)},
-                    share_form=values,
-                ),
-                status_code=400,
-            )
-
-    @app.get("/shares/{share_euid}", include_in_schema=False)
-    async def share_detail_page(
-        request: Request,
-        share_euid: str,
-        profile: dict[str, Any] = Depends(require_ui_session),
-    ) -> HTMLResponse:
-        try:
-            share = service.get_share(share_euid)
-            return templates.TemplateResponse(
-                request,
-                "shares.html",
-                _share_list_context(
-                    profile=profile,
-                    selected_share=share,
-                    share_audit=service.list_share_audit(share_euid),
-                ),
-            )
-        except DeweyNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.post("/shares/{share_euid}/access-package", include_in_schema=False)
-    async def share_access_package_page(
-        request: Request,
-        share_euid: str,
-        profile: dict[str, Any] = Depends(require_ui_session),
-    ) -> HTMLResponse:
-        form = await request.form()
-        delivery_mode = str(form.get("delivery_mode") or "").strip()
-        try:
-            package = service.create_share_access_package(
-                share_euid,
-                delivery_mode=delivery_mode,
-                actor_email=str(profile.get("email") or "").strip(),
-                actor_groups=list(profile.get("groups") or []),
-                ip=request.client.host if request.client else None,
-                user_agent=request.headers.get("user-agent"),
-                signed_ttl_seconds=int(form.get("signed_ttl_seconds") or 0) or None,
-            )
-            share = service.get_share(share_euid)
-            return templates.TemplateResponse(
-                request,
-                "shares.html",
-                _share_list_context(
-                    profile=profile,
-                    selected_share=share,
-                    share_audit=service.list_share_audit(share_euid),
-                    access_package=package,
-                    share_message={"state": "ok", "detail": "Access package generated."},
-                ),
-            )
-        except DeweyNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (PermissionError, ValueError) as exc:
-            share = service.get_share(share_euid)
-            return templates.TemplateResponse(
-                request,
-                "shares.html",
-                _share_list_context(
-                    profile=profile,
-                    selected_share=share,
-                    share_audit=service.list_share_audit(share_euid),
-                    share_message={"state": "error", "detail": str(exc)},
-                ),
-                status_code=400,
-            )
-
-    @app.post("/shares/{share_euid}/revoke", include_in_schema=False)
-    async def share_revoke_page(
-        request: Request,
-        share_euid: str,
-        profile: dict[str, Any] = Depends(require_ui_session),
-    ) -> HTMLResponse:
-        form = await request.form()
-        try:
-            payload = service.revoke_share(
-                share_euid,
-                revoked_by=str(profile.get("email") or "").strip(),
-                reason=str(form.get("reason") or "").strip() or None,
-                policy_revision=int(form["policy_revision"])
-                if form.get("policy_revision")
-                else None,
-            )
-            return templates.TemplateResponse(
-                request,
-                "shares.html",
-                _share_list_context(
-                    profile=profile,
-                    selected_share=payload,
-                    share_audit=service.list_share_audit(share_euid),
-                    share_message={"state": "ok", "detail": "Share revoked."},
-                ),
-            )
-        except DeweyNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.post("/share-roots/create", include_in_schema=False)
-    async def share_roots_create_page(
-        request: Request,
-        profile: dict[str, Any] = Depends(require_ui_session),
-    ) -> HTMLResponse:
-        form = await request.form()
-        values = _string_form_values(form)
-        try:
-            _, payload = service.create_share_root(
-                root_uri=str(values.get("root_uri") or "").strip(),
-                name=str(values.get("name") or "").strip() or None,
-                purpose=str(values.get("purpose") or "").strip() or None,
-                owner_email=str(values.get("owner_email") or "").strip()
-                or str(profile.get("email") or "").strip(),
-                allowed_delivery_modes=split_csv(values.get("allowed_delivery_modes")),
-                idempotency_key=_new_idempotency_key("ui-share-root-create"),
-            )
-            return templates.TemplateResponse(
-                request,
-                "shares.html",
-                _share_list_context(
-                    profile=profile,
-                    share_message={
-                        "state": "ok",
-                        "detail": "Tracked share root registered.",
-                        "share_root": payload,
-                    },
-                ),
-                status_code=201,
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            return templates.TemplateResponse(
-                request,
-                "shares.html",
-                _share_list_context(
-                    profile=profile,
-                    share_message={"state": "error", "detail": str(exc)},
-                    share_root_form=values,
-                ),
-                status_code=400,
-            )
-
-    @app.post("/share-roots/{share_root_euid}/subsets/create", include_in_schema=False)
-    async def share_root_subset_create_page(
-        request: Request,
-        share_root_euid: str,
-        profile: dict[str, Any] = Depends(require_ui_session),
-    ) -> HTMLResponse:
-        form = await request.form()
-        values = _string_form_values(form)
-        delivery_modes = split_csv(values.get("delivery_modes"))
-        try:
-            _, payload = service.create_share_root_subset(
-                share_root_euid,
-                targets=_share_form_targets(values),
-                name=str(values.get("name") or "").strip() or None,
-                purpose=str(values.get("purpose") or "").strip() or None,
-                owner_email=str(values.get("owner_email") or "").strip()
-                or str(profile.get("email") or "").strip(),
-                allowed_users=split_csv(values.get("allowed_users")),
-                allowed_domains=split_csv(values.get("allowed_domains")),
-                allowed_groups=split_csv(values.get("allowed_groups")),
-                delivery_modes=delivery_modes,
-                expires_at=str(values.get("expires_at") or "").strip() or None,
-                ttl_seconds=int(values.get("ttl_seconds") or 0) or None,
-                idempotency_key=_new_idempotency_key("ui-share-root-subset-create"),
-            )
-            return templates.TemplateResponse(
-                request,
-                "shares.html",
-                _share_list_context(
-                    profile=profile,
-                    selected_share=payload,
-                    share_audit=service.list_share_audit(payload["share_euid"]),
-                    share_message={"state": "ok", "detail": "Share root subset created."},
-                ),
-                status_code=201,
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            return templates.TemplateResponse(
-                request,
-                "shares.html",
-                _share_list_context(
-                    profile=profile,
-                    share_message={"state": "error", "detail": str(exc)},
-                    share_subset_form=values,
-                ),
-                status_code=400,
-            )
-
-    @app.post("/artifacts/share", include_in_schema=False)
-    async def artifacts_share(
-        request: Request, profile: dict[str, Any] = Depends(require_ui_session)
-    ) -> HTMLResponse:
-        form = await request.form()
-        artifact_euids = [
-            str(item).strip() for item in form.getlist("artifact_euids") if str(item).strip()
-        ]
-        ttl_hours = max(1, int(form.get("share_ttl_hours") or 24))
-        actor_email = str(profile.get("email") or "").strip()
-        share_rows: list[dict[str, Any]] = []
-        for artifact_euid in artifact_euids:
-            _, payload = service.create_share(
-                target_kind="artifact_object",
-                target_euid=artifact_euid,
-                targets=[],
-                name=f"Artifact share {artifact_euid}",
-                purpose="download",
-                expires_at=None,
-                owner_email=actor_email or None,
-                allowed_users=[actor_email] if actor_email else [],
-                allowed_domains=[],
-                allowed_groups=[],
-                delivery_modes=["presigned_s3"],
-                ttl_seconds=ttl_hours * 3600,
-                idempotency_key=_new_idempotency_key("ui-artifact-share"),
-            )
-            share_rows.append(payload)
-        search_form, search_result = _rerun_artifact_search(
-            _parse_state_json(form.get("artifact_search_form_state")),
-            profile=profile,
-        )
-        return _artifact_page_response(
-            request,
-            profile=profile,
-            artifact_search_form=search_form,
-            artifact_search_result=search_result,
-            artifact_share_results=share_rows,
-            active_section="search",
+            _template_context(profile=profile, is_admin=_is_admin(profile)),
         )
 
     @app.post("/artifacts/sets/create", include_in_schema=False)
@@ -3363,55 +3004,6 @@ def create_app(
             headers={"Content-Disposition": 'attachment; filename="dewey_artifact_sets.tsv"'},
         )
 
-    @app.post("/artifacts/sets/share", include_in_schema=False)
-    async def artifacts_set_share(
-        request: Request, profile: dict[str, Any] = Depends(require_ui_session)
-    ) -> HTMLResponse:
-        form = await request.form()
-        artifact_set_euid = str(form.get("selected_artifact_set_euid") or "").strip()
-        if not artifact_set_euid:
-            return _artifact_page_response(
-                request,
-                profile=profile,
-                artifact_set_share_result={"status": "error", "detail": "No artifact set selected"},
-                active_section="artifact_sets",
-            )
-        duration_days = max(1.0, float(form.get("share_duration_days") or 1))
-        expires_at = (
-            (datetime.now(timezone.utc) + timedelta(days=duration_days))
-            .isoformat()
-            .replace("+00:00", "Z")
-        )
-        delivery_mode = str(form.get("share_transport") or "presigned_s3_manifest").strip().lower()
-        actor_email = str(profile.get("email") or "").strip()
-        _, payload = service.create_share(
-            target_kind="artifact_set",
-            target_euid=artifact_set_euid,
-            targets=[],
-            name=f"Artifact set share {artifact_set_euid}",
-            purpose="artifact-set-share",
-            expires_at=expires_at,
-            owner_email=actor_email or None,
-            allowed_users=[actor_email] if actor_email else [],
-            allowed_domains=[],
-            allowed_groups=[],
-            delivery_modes=[delivery_mode],
-            ttl_seconds=None,
-            idempotency_key=_new_idempotency_key("ui-set-share"),
-        )
-        artifact_set_search_form, artifact_set_search_result = _rerun_artifact_set_search(
-            _parse_state_json(form.get("artifact_set_search_form_state")),
-            profile=profile,
-        )
-        return _artifact_page_response(
-            request,
-            profile=profile,
-            artifact_set_search_form=artifact_set_search_form,
-            artifact_set_search_result=artifact_set_search_result,
-            artifact_set_share_result=payload,
-            active_section="artifact_sets",
-        )
-
     @app.post("/api/v1/literature/search")
     async def literature_search(
         body: LiteratureSearchRequest,
@@ -3488,7 +3080,7 @@ def create_app(
         "/api/v1/artifacts/{artifact_euid}",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def get_artifact(artifact_euid: str) -> dict[str, Any]:
+    def get_artifact(artifact_euid: str) -> dict[str, Any]:
         try:
             return service.get_artifact(artifact_euid)
         except DeweyNotFoundError as exc:
@@ -3498,7 +3090,7 @@ def create_app(
         "/api/v1/artifacts/{artifact_euid}/children",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def get_artifact_children(
+    def get_artifact_children(
         artifact_euid: str,
         limit: int = Query(default=200, ge=1, le=2000),
     ) -> dict[str, Any]:
@@ -3512,7 +3104,7 @@ def create_app(
         "/api/v1/artifacts/{artifact_euid}/parents",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def get_artifact_parents(
+    def get_artifact_parents(
         artifact_euid: str,
         limit: int = Query(default=200, ge=1, le=2000),
     ) -> dict[str, Any]:
@@ -3523,7 +3115,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/v1/artifacts/{artifact_euid}/graph")
-    async def get_artifact_graph(
+    def get_artifact_graph(
         artifact_euid: str,
         depth: int = Query(default=3, ge=0, le=6),
         limit: int = Query(default=200, ge=1, le=500),
@@ -3615,7 +3207,7 @@ def create_app(
         "/api/v1/artifacts",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def list_artifacts(
+    def list_artifacts(
         artifact_type: str | None = Query(default=None),
         producer_system: str | None = Query(default=None),
         limit: int = Query(default=200, ge=1, le=2000),
@@ -3776,7 +3368,8 @@ def create_app(
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> dict[str, Any]:
         try:
-            status_code, payload = service.register_analysis_results(
+            status_code, payload = await run_in_threadpool(
+                service.register_analysis_results,
                 request_body=body,
                 idempotency_key=idempotency_key,
                 request_id=str(
@@ -3797,6 +3390,20 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/analysis-results/registrations/{receipt_euid}/members/{artifact_euid}/multiqc-digest",
+        dependencies=[Depends(api_auth_dep)],
+    )
+    def bind_registered_multiqc_member(receipt_euid: str, artifact_euid: str) -> dict[str, Any]:
+        from dewey_service.registered_multiqc_digest import bind_registered_member
+
+        try:
+            return bind_registered_member(service, receipt_euid, artifact_euid)
+        except DeweyNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DeweyConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post(
         "/api/v1/artifacts/upload-sessions",
@@ -3855,7 +3462,7 @@ def create_app(
         "/api/v1/artifact-sets/{artifact_set_euid}",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def get_artifact_set(artifact_set_euid: str) -> dict[str, Any]:
+    def get_artifact_set(artifact_set_euid: str) -> dict[str, Any]:
         try:
             return service.get_artifact_set(artifact_set_euid)
         except DeweyNotFoundError as exc:
@@ -3865,7 +3472,7 @@ def create_app(
         "/api/v1/artifact-sets",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def list_artifact_sets(
+    def list_artifact_sets(
         artifact_set_type: str | None = Query(default=None),
         limit: int = Query(default=200, ge=1, le=2000),
     ) -> dict[str, Any]:
@@ -3876,33 +3483,10 @@ def create_app(
         return {"items": rows, "total": len(rows)}
 
     @app.post(
-        "/api/v1/artifact-sets/analysis/register",
-        dependencies=[Depends(api_auth_dep)],
-    )
-    async def register_analysis_artifact_set(
-        body: AnalysisArtifactSetRegistrationRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ) -> dict[str, Any]:
-        try:
-            status_code, payload = service.register_analysis_artifact_set(
-                body,
-                idempotency_key=idempotency_key,
-            )
-            return {"status_code": status_code, **payload}
-        except DeweyNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except DeweyConflictError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    @app.post(
         "/api/v1/artifact-sets/multiqc/register",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def register_multiqc_artifact_set(
+    def register_multiqc_artifact_set(
         body: PackageRegistration,
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> dict[str, Any]:
@@ -3925,7 +3509,7 @@ def create_app(
         "/api/v1/artifact-sets",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def create_artifact_set(
+    def create_artifact_set(
         body: ArtifactSetCreateRequest,
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> dict[str, Any]:
@@ -3947,7 +3531,7 @@ def create_app(
         "/api/v1/artifact-sets/{artifact_set_euid}/members",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def add_artifact_set_member(
+    def add_artifact_set_member(
         artifact_set_euid: str,
         body: ArtifactSetMemberRequest,
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
@@ -3990,6 +3574,64 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post(
+        "/api/v1/qeo/report-source", dependencies=[Depends(require_qeo_source_auth(settings))]
+    )
+    def qeo_report_source(body: QeoSourceRequest, request: Request):
+        from dewey_service.audit import request_audit_context
+        from dewey_service.registry_access import Principal, principal_context
+        from dewey_service.share_context import require_trusted_tailnet
+
+        require_trusted_tailnet(request)
+        try:
+            with (
+                principal_context(
+                    Principal(
+                        subject="qeo2:multiqc-source",
+                        roles=("READ_WRITE",),
+                        internal=True,
+                        service=True,
+                    )
+                ),
+                request_audit_context(),
+            ):
+                return ensure_source(service, settings, body)
+        except DeweyNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except DeweyConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post(
+        "/api/v1/qeo/report-evidence", dependencies=[Depends(require_qeo_source_auth(settings))]
+    )
+    def qeo_report_evidence(body: QeoEvidenceReferenceRequest, request: Request):
+        from dewey_service.audit import request_audit_context
+        from dewey_service.registry_access import Principal, principal_context
+        from dewey_service.share_context import require_trusted_tailnet
+
+        require_trusted_tailnet(request)
+        try:
+            with (
+                principal_context(
+                    Principal(
+                        subject="qeo2:multiqc-source",
+                        roles=("READ_WRITE",),
+                        internal=True,
+                        service=True,
+                    )
+                ),
+                request_audit_context(),
+            ):
+                return link_evidence(service, settings, body)
+        except DeweyNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except DeweyConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post(
         "/api/v1/resolve/multiqc",
         dependencies=[Depends(require_qeo_resolver_auth(settings))],
     )
@@ -4010,7 +3652,7 @@ def create_app(
         "/api/v1/resolve/artifact",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def resolve_artifact(body: ResolveArtifactRequest) -> dict[str, Any]:
+    def resolve_artifact(body: ResolveArtifactRequest) -> dict[str, Any]:
         try:
             return service.resolve_artifact(body.artifact_euid)
         except DeweyNotFoundError as exc:
@@ -4020,7 +3662,7 @@ def create_app(
         "/api/v1/resolve/artifact-set",
         dependencies=[Depends(api_auth_dep)],
     )
-    async def resolve_artifact_set(body: ResolveArtifactSetRequest) -> dict[str, Any]:
+    def resolve_artifact_set(body: ResolveArtifactSetRequest) -> dict[str, Any]:
         try:
             return service.resolve_artifact_set(body.artifact_set_euid)
         except DeweyNotFoundError as exc:
@@ -4110,6 +3752,15 @@ def create_app(
             return service.list_share_audit(share_euid)
         except DeweyNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/share-roots")
+    async def list_share_roots(
+        limit: int = Query(200, ge=1, le=2000),
+        actor=Depends(managed_share_auth_dep),
+    ) -> dict[str, Any]:
+        if not actor.admin:
+            raise HTTPException(403, "Share root listing requires an administrator")
+        return {"items": service.list_share_roots(limit=limit)}
 
     @app.post(
         "/api/v1/share-roots",
@@ -4242,8 +3893,10 @@ def create_app(
         try:
             from daylily_tapdb.external_references import TapDBObjectTarget
 
+            from dewey_service import owy_prefix_auth
             from dewey_service.integrations.tapdb_external_references import build_external_target
 
+            owy_prefix_auth.validate_external_request(body)
             target = build_external_target(
                 {
                     "external_system": body.external_system.strip().lower(),
@@ -4252,20 +3905,30 @@ def create_app(
                     "reference_target": body.reference_target,
                 }
             )
+            if body.registration_owner is not None and not isinstance(target, TapDBObjectTarget):
+                raise ValueError("A registration-owner receipt requires a native TapDB identity")
             if isinstance(target, TapDBObjectTarget):
                 owner = await _validate_external_reference_euid(
                     target.target_object_euid,
                     expected_service_id=target.target_service_id,
+                    expected_object_type=body.external_object_type.strip().lower(),
+                    registration_owner=body.registration_owner,
+                    tenant_id=str(target.target_tenant_id)
+                    if target.target_tenant_id is not None
+                    else None,
                 )
                 declared_tenant = (
                     str(target.target_tenant_id) if target.target_tenant_id is not None else None
                 )
+                if target.target_euid_spec_version != owner["target_euid_spec_version"]:
+                    raise ValueError("Native EUID specification differs from owner receipt")
                 if declared_tenant != owner["target_tenant_id"]:
                     raise ValueError("Native target tenant scope differs from owner receipt")
                 if body.external_object_type.strip().lower() != owner["external_object_type"]:
                     raise ValueError(
                         "Declared external object type differs from native owner template"
                     )
+                owy_prefix_auth.validate_bloom_owner(body, owner)
             status_code, payload = service.create_external_object(
                 external_system=body.external_system,
                 external_object_type=body.external_object_type,
@@ -4290,6 +3953,9 @@ def create_app(
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> dict[str, Any]:
         try:
+            from dewey_service.owy_prefix_auth import validate_relation_request
+
+            validate_relation_request(body)
             status_code, payload = service.attach_external_object_relation(
                 target_type=body.target_type,
                 target_euid=body.target_euid,

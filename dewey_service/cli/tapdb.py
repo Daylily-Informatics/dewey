@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 import typer
 from cli_core_yo import ccyo_out
 
-from dewey_service.cli._registry_v2 import REQUIRED_MUTATING, register_group_commands
+from dewey_service.cli._registry import REQUIRED_MUTATING, register_group_commands
 from dewey_service.cli.common import PROJECT_ROOT
 from dewey_service.defaults import AWS_PROFILE_REQUIRED_MESSAGE, resolve_aws_profile
 from dewey_service.integrations.tapdb_runtime import (

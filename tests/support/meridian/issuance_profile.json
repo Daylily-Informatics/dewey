@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "mode": "canonical",
+  "spec_version": "2.0.0",
+  "site": "Z",
+  "registry_revision": "dewey-fixture-1",
+  "role_prefixes": {
+    "generic": "DG",
+    "template": "DX",
+    "lineage": "DE",
+    "instances": {
+      "data/artifact/generic": {
+        "property": "storage_kind",
+        "values": {
+          "object": "DF",
+          "prefix": "DP"
+        }
+      },
+      "data/artifact_set": "DFS",
+      "access/share": "DS"
+    }
+  }
+}

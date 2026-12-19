@@ -8,5 +8,6 @@ dependencies:
   - python=3.12.0
   - jq
   - fd-find
+  - tesseract=5
   - rclone
   - setuptools<81

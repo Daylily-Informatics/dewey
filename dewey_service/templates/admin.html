@@ -1,6 +1,6 @@
 <!doctype html>
 {% from "_chrome.html" import environment_chrome, page_footer %}
-<html lang="en" data-lsmc-service="dewey" data-theme="dark">
+<html lang="en" data-daylily-service="dewey" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -42,7 +42,7 @@
 
         <section class="panel" aria-label="Scoped share expiration policy">
           <h2>Share expiration policy</h2>
-          <p>No expiry is available only when the original creator is a verified lsmc.com or lsmc.bio account and the entire audience uses exact lsmc.com/lsmc.bio accounts or domains.</p>
+          <p>No expiry is available only when the original creator is a verified internal user and the entire audience uses exact internal accounts or domains.</p>
           <p>Any other creator, outside recipient, public-registration audience or included subdomain requires a finite expiration: 14 days by default, maximum 365 days.</p>
           <p>Eligible internal shares may also use an explicit finite expiration. The former global lifetime setting is historical, not a mutable no-expiry authorization. Delivery credentials and listing-cache settings remain separately configurable.</p>
           <p>Inactive shares require explicit manager revival, a new expiration and recipient reauthorization. Existing policy exceptions require review; they are not automatically changed.</p>
@@ -212,6 +212,7 @@
       </main>
       {{ page_footer(git_meta, build_version) }}
     </div>
-    <script src="{{ static_url('lsmc_ui.js') }}"></script>
+    <script src="{{ static_url('dayhoff_typography.js') }}"></script>
+    <script src="{{ static_url('daylily_ui.js') }}"></script>
   </body>
 </html>

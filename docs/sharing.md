@@ -1,20 +1,18 @@
-# Managed Dewey sharing — 12.x
+# Managed Dewey sharing
 
-This is the schema-3 source contract. The [release ledger](plans/20261026T010947Z_dewey_12_sharing_release_ledger.md) separates implementation, tests, tagged images, deployment and acceptance. The [11.0.10 analysis](dev-docs/20261025_dewey_capabilities.md) remains a historical baseline.
-
-The current sharing behavior includes scoped expiration, explicit revival, and
-recipient notification from `dewey@lsmc.com`. Release-specific build/deployment
-results belong in the dated release ledgers; the 12.0.8 closeout below is historical,
-not the current deployed-version record.
+Use the [schema-3 sharing API](apis.md) to grant and revoke access to records.
+[Storage and revision operations](storage-revisions.md) covers grant read
+policies, version identity and retention. The [notification provider](share_notifications.md)
+handles invitations when you add recipients.
 
 The shared-report viewer shows a compact title/session notice that can be
-dismissed and disappears10seconds after page load. The report then fills the
+dismissed and disappears 10 seconds after page load. The report then fills the
 available viewport, including on mobile. Access or handoff errors remain visible
 and reappear if the notice has already disappeared. Ordinary registry success
-notices also disappear after10seconds; errors remain visible.
+notices also disappear after 10 seconds; errors remain visible.
 
 A sharing session is restricted even when the account also has ordinary management
-rights. An entitled manager can use [normal management sign-in](https://dewey.day.lsmc.bio/auth/login?next=%2Fui)
+rights. An entitled manager can use `/auth/login?next=%2Fui` on this deployment
 from an approved network to restore console access. This replaces that profile's
 session without widening any share grant; separate profiles keep the two sessions independent.
 
@@ -60,13 +58,13 @@ authorization contract.
 
 A creator needs delegation authority over every selected target. An active share then authorizes its verified recipient without a separate artifact ACL, S3 permission or tenant membership. Owners/managers still need a recipient grant to read bytes. Management stays on trusted ingress; public ingress exposes only recipient, authentication and isolated-report routes.
 
-Choose `audience: recipients` for mixed internal/external email or deliberate domain grants, or `audience: public_registered` for any current verified registered email. Neither permits anonymous access. A pending grant can name an unregistered person. Login creates share-only identities without automatic tenant admission. Domain grants match exactly unless `include_subdomains` is true; a domain predicate does not confer organization membership.
+Choose `audience: recipients` for mixed internal/external email or deliberate domain grants, or `audience: public_registered` for verified staff on the trusted network. Neither permits anonymous access. A pending grant can name an unregistered person. Login creates share-only identities without automatic tenant admission. Domain grants match exactly unless `include_subdomains` is true; a domain predicate does not confer organization membership.
 
 Objects are fixed targets. A selection/set freezes persisted member targets; prefixes remain live and include later matching descendants. A fixed set containing a prefix therefore has fixed roots and live contents beneath that prefix. No selection copies or freezes S3 bytes.
 
 Filters are case-sensitive and target-relative: `*` stays within a segment, `**` crosses segments, and `?` matches one non-separator. Share-wide exclusions constrain every grant; grant exclusions narrow that grant only. `denied_emails` overrides all grants for that address. Grant `target_euids` limits the applicable native members. Preview is bounded; a partial count or empty filtered page is not complete enumeration.
 
-Omitted `expires_at` defaults to no expiration only for a verified exact `lsmc.com`/`lsmc.bio` original creator and an entirely exact internal audience. Other shares default to 14 days, have a maximum of 365 days, and cannot use indefinite access. Eligible internal shares may also set a finite date. Explicit `expires_at: null` is allowed only for the eligible internal scope. Finite timestamps must be future and timezone-bearing ISO 8601. Grant expiry cannot exceed share expiry. Credentials remain finite. Atomic edits use the current `policy_revision`; stale edits return 409. Removing a target retains its artifact/S3 bytes. Inactive shares can be explicitly revived with a new finite expiration and reviewed recipients; old aliases/contexts and revoked individual grants are not silently restored.
+Omitted `expires_at` defaults to no expiration only for a verified original creator and an audience entirely within the exact domains in `share.internal_domains`. Other shares default to 14 days, have a maximum of 365 days, and cannot use indefinite access. Eligible internal shares may also set a finite date. Explicit `expires_at: null` is allowed only for the eligible internal scope. Finite timestamps must be future and timezone-bearing ISO 8601. Grant expiry cannot exceed share expiry. Credentials remain finite. Atomic edits use the current `policy_revision`; stale edits return 409. Removing a target retains its artifact/S3 bytes. Inactive shares can be explicitly revived with a new finite expiration and reviewed recipients; old aliases/contexts and revoked individual grants are not silently restored.
 
 ## URLs and delivery
 
@@ -93,9 +91,14 @@ New managed-share raw S3 presigns are disabled. Obsolete modes/payloads fail exp
 
 ## WWW reports
 
-Declare `content_mode: www`, `report_entrypoint` and `report_bundle_root`. `/fetch/<identifier>/multiqc.html` opens a trusted application wrapper. Include the sibling/subdirectory assets in the selected prefix and bundle; sharing just the HTML object does not authorize siblings.
+Declare `content_mode: www`, `report_entrypoint` and `report_bundle_root` when creating or editing the share. The shared-files View report link opens that configured entrypoint through its durable recipient URL; viewers do not choose a bundle root. Other HTML files remain available as downloads. `/fetch/<identifier>/multiqc.html` opens a trusted application wrapper. For ordinary HTML, include its supporting files in a selected prefix and bundle. MultiQC object registrations save a validated report bundle automatically, including renamed HTML recognized by its MultiQC title or standard generator/author metadata. A MultiQC filename (not merely an ancestor directory name), artifact type or explicit report-kind declaration also identifies custom-titled HTML exports; they undergo the same dependency and boundary validation. New MultiQC WWW shares use that saved entrypoint and bounded assets; recipients have no bundle settings to supply.
 
-Report HTML/CSS/JavaScript/data execute on a unique `pv-<context>.dewey-content.day.lsmc.bio` host. A one-use POST handoff and Secure HttpOnly host cookie bind the viewer and finite context. Every asset checks current identity/policy and stays within its bundle. Logout, expiry, revocation or session invalidation prevents subsequent assets.
+
+MultiQC registration reads the HTML and declared linked HTML/CSS dependencies through current storage authorization. A missing asset, unsafe path, unrelated linked HTML report or required external resource fails explicitly before creating the registration. Standalone embedded reports remain single objects. Registered section pages use an explicitly linked parent index with a reciprocal section link to establish the enclosing report boundary; saved parent validation is reused when its index ETag matches. Existing direct-path changes are reported for review rather than silently migrated. Asset directories named for the report (`<report>_files/` and `<report>_data/`) admit future matching files; generic assets admit only their declared exact paths. Each share retains its own bundle snapshot and checks that boundary in addition to current grants and file exclusions. Register the complete uploaded bundle after all its files exist.
+
+For existing registrations, Admin → **Review and repair MultiQC bundles** inventories all accessible S3 HTML objects, including renamed MultiQC reports. Review shows declared assets and current shares before any repair. Repair preserves report/share EUIDs, recipient URLs, targets, audience and expiry. Existing custom file selections, incompatible expiry policy and missing storage permissions are reported for explicit review rather than widened. Required external assets are listed together with each affected registration and its current shares so a bounded local-bundle conversion can be reviewed; the viewer content policy is not relaxed. Other HTML and standalone MultiQC do not need asset expansion. The same supported operations are available as `dewey artifacts multiqc-candidates` and `dewey artifacts multiqc-bundle <EUID>`; `--apply --repair-shares` applies the reviewed bundle digest through the canonical API.
+
+Report HTML/CSS/JavaScript/data execute on a unique `pv-<context>.<content_host_suffix>` host. A one-use POST handoff and Secure HttpOnly host cookie bind the viewer and finite context. Every asset checks current identity/policy and stays within its bundle. Logout, expiry, revocation or session invalidation prevents subsequent assets.
 
 The isolated iframe allows scripts and same-origin within its separate content host. The iframe and content policy permit local form-driven exports and generated downloads. CSP still blocks network form submissions, workers and nested frames. Application cookies/APIs are unavailable to report scripts. Chrome may ask you to allow multiple downloads when MultiQC saves one file per selected plot. Reports requiring additional browser capabilities need a separate product decision.
 
@@ -120,7 +123,7 @@ At `/recipient/account`, issue a separately revocable personal credential for 1�
 
 For CLI, set `DEWEY_API_URL` to the exact HTTPS origin and `DEWEY_API_TOKEN_FILE` to an absolute mode-600 file. Curl/wget send the credential through `Authorization: Bearer …`. Never put it in a durable URL.
 
-Creating or adding an explicit email recipient sends a share notification from `dewey@lsmc.com` for internal and external addresses. An unknown recipient also receives account-creation instructions in the invitation. Domain grants do not broadcast email. Native notification records distinguish accepted, failed or uncertain submission; acceptance means the mail provider accepted the request. Cognito owns verification/recovery. Failures retain the grant/destination without automatic resend loops.
+Creating or adding an explicit email recipient sends a share notification through [the configured notification provider](share_notifications.md) for internal and external addresses. An unknown recipient also receives account-creation instructions in the invitation. Domain grants do not broadcast email. Native notification records distinguish accepted, failed or uncertain submission; acceptance means the mail provider accepted the request. Cognito owns verification/recovery. Failures retain the grant/destination without automatic resend loops.
 
 ## API and CLI
 
@@ -162,13 +165,12 @@ Example named-recipient policy (omitted expiry follows the creator/audience poli
 {"name":"Reviewed reports","audience":"recipients","content_mode":"download","include_patterns":["reports/**"],"exclude_patterns":["reports/internal/**"],"grants":[{"recipient_type":"email","recipient":"recipient@example.org"}]}
 ```
 
-For registration-open access, use `audience: public_registered` without named grants. It defaults to 14 days and requires a finite expiration within 365 days; indefinite public access is not supported. Edits carry `policy_revision` and all replacement restrictions intended to remain.
+For verified staff access on trusted ingress, use `audience: public_registered` without named grants. It defaults to 14 days and requires a finite expiration within 365 days; indefinite public access is not supported. Edits carry `policy_revision` and all replacement restrictions intended to remain.
 
 ## Reports and storage references
 
 Reports cover current lifecycle/audience/mode, finite duration buckets, indefinite shares, age, last access, verified viewers and unused shares. Windowed native events distinguish authorization evaluations, report entries/assets, HEAD/304/ranges, archives, interruption and server bytes. Retries produce separate responses; server completion never proves client persistence. Historical raw-presign consumption is unobserved.
 
-Version 12.0.6 also persists authenticated denials during share identifier resolution. Earlier missing denial events are not backfilled; report completeness describes the retained source inventory and events, not reconstructed historical requests. The release ledger records the correction and its acceptance window.
 
 Inventory pages bind `observed_at` and `inventory_sha256`; send the latter as `expected_inventory_sha256` on following pages. Drift fails 409 rather than mixing exports. Exports report windows, watermarks and completeness. Owners see their inventory; admins can select other owners. Preserved legacy history has separate coverage.
 
@@ -178,18 +180,19 @@ Rebind compares complete size and qualified S3 FULL_OBJECT SHA-256 evidence, rej
 
 Use explicit configuration and independent public/private proxy assertions. Strip caller assertions/forwarded trust headers; the loopback transport peer plus configured secret establishes ingress class. Public paths exclude management, generic Login pages, service backchannels and sibling services.
 
-`dewey config prepare-sharing-v12` writes a reviewed new configuration. Enable Login's optional `recipient_access` contract and run `lsmc-login state init-recipients` against its existing explicit state database. Preserve Cognito pool/app clients/providers and shared-library pins. Install only `sharing3.repository-pack.json` through `dewey db registry-templates` with the reviewed operator config.
+Set up the [recipient identity and notification endpoints](configuration.md#login-and-service-clients) with the Login operator. Use `dewey db registry-templates` with the operator configuration and the reviewed `sharing3.repository-pack.json` for schema 3.
 
-Run `dewey db upgrade-sharing-v3 --phase inventory|apply|verify` with private inventory, exact digest and attribution. Fence sharing writes, drain delivery, recheck inventory, convert and reconcile before starting Dewey 12. Preserve identities, grants, scope, inactive history and lineage; ambiguity blocks cutover. **Never rerun historical `upgrade-sharing` retirement logic.** After schema 3/new writes, image-only rollback is invalid: fence and repair forward or separately review a restoration preserving intervening writes/history.
+A deployment with verified sharing schema 3 keeps its current marker, identities, grants, revisions, audit history and lineage. Dewey 16 removes the retired `dewey db upgrade-sharing` command and its cutoff-based retirement logic. Do not run archived conversion scripts during a routine upgrade.
+
+Only a store with a verified schema 2 marker is eligible for the preserving schema 3 conversion. Fence sharing writes and drain delivery. Run `dewey db upgrade-sharing-v3` with an explicit operator, attribution and private inventory. Use `--phase inventory` first, then `--phase apply` and `--phase verify` with the reviewed digest and separate private receipts. Resolve ambiguous records before conversion. A missing verified schema 2 marker requires owner review. After schema 3 writes, repair forward or separately review a restoration that preserves intervening writes and history.
 
 ## Create or edit a share
 
 The share form starts with its name, recipient email addresses (one per line), and
 expiration. Recipients sign in using their verified email address.
 
-No expiration is the default only when the original creator has a verified exact
-`lsmc.com` or `lsmc.bio` address and the entire audience is also exact
-`lsmc.com`/`lsmc.bio`. Other audiences default to 14 days and require a finite
+No expiration is the default only when the verified original creator and
+the entire audience use exact domains in `share.internal_domains`. Other audiences default to 14 days and require a finite
 expiration within 365 days. Dates use your local time zone; manual UTC offsets are
 in Advanced for daylight-saving ambiguity. Existing expiration values are retained
 unless you edit them.
@@ -207,3 +210,14 @@ Advanced rather than flattening those rules into an email list.
 
 The `?` help disclosures work by keyboard or tap. **Sharing help** in the dialog
 contains a short guide without requiring a separate documentation page.
+
+
+## Recipient grants and cost reports
+
+Public HTTPS accepts the recipient routes on the dedicated share listener. A verified email must match an active named email or domain grant, including its target and path selection. The library, search, management, and financial reports require trusted private ingress and a verified Dewey user in the exact `registry.staff_domain`. Scoped workload credentials use private APIs.
+
+`max_accesses` on an email or domain grant is optional. A positive integer sets the allowance. A domain shares one counter among its verified recipients. One fresh file download, archive download, or report open consumes one access. An archive needs a single grant covering its selected members. Choose a narrower archive path when members belong to disjoint grants. A range continuation uses its recipient-bound receipt and original target. Preview assets use the report grant. Management displays used and remaining counts. Policy edits preserve usage.
+
+Staff can open **Cost reports** in the library. The bucket view uses resource-level CUR unblended charges and reports daily bucket ownership, region, storage class, category and currency. Shared-bucket estimates use observed registered prefixes and compatible request units. The sharing view drills from domain to email and shows admissions, attempts, server bytes, allocated charges and residual spend. The prefix activity view accepts disjoint or overlapping slash-delimited roots and identifies missing daily observations. The two financial views cover overlapping spend.
+
+Production report inputs come from the private Storage Lens Parquet exports, the hourly CUR and native Dewey events. Direct S3 reads carry no Dewey recipient identity. Historical rows without sufficient measurements retain their unassigned cost. A blank prefix observation is unavailable.

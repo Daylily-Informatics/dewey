@@ -140,25 +140,3 @@ def transaction_attribution(settings, operation: str, *, commit: bool):
         request_id=invocation,
         operation_id=f"{operation}:{uuid4()}",
     )
-
-
-@contextmanager
-def qeo_dispatch_attribution_context():
-    """The unattended outbox dispatch entrypoint explicitly acts as Dewey."""
-    from uuid import uuid4
-
-    from daylily_tapdb.security_context import Attribution
-
-    envelope = Attribution(
-        actor_kind="service",
-        actor_issuer="dewey",
-        actor_subject="dewey:qeo-dispatch",
-        service_identity="dewey",
-        request_id=str(uuid4()),
-        operation_id=str(uuid4()),
-    )
-    token = _EXPLICIT_ATTRIBUTION.set(envelope)
-    try:
-        yield envelope
-    finally:
-        _EXPLICIT_ATTRIBUTION.reset(token)

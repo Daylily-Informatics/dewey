@@ -6,6 +6,8 @@ import datetime as dt
 import inspect
 from contextlib import contextmanager
 from hashlib import sha256
+from itertools import batched
+from pathlib import Path
 from time import monotonic
 from typing import Any, Generator, Optional, cast
 
@@ -15,23 +17,27 @@ from daylily_tapdb import (
     generic_instance,
     generic_instance_lineage,
 )
+from daylily_tapdb.euid import HISTORICAL_SPEC_VERSION, binding_spec_version
+from daylily_tapdb.issuance import profile_from_config
 from daylily_tapdb.revisions import RevisionConflict
 from daylily_tapdb.services.object_operations import (
     ObjectSelector,
     soft_delete_object,
     update_object,
 )
-from daylily_tapdb.web.runtime import get_db
+from daylily_tapdb.web.runtime import RuntimeDBConnection, get_db
 from fastapi import HTTPException
-from sqlalchemy import and_, text
+from sqlalchemy import and_, func, text, tuple_
 from sqlalchemy.orm import Session
 
 from dewey_service.audit import creation_audit_fields, transaction_attribution, update_audit_fields
 from dewey_service.integrations.tapdb_runtime import ensure_tapdb_version, load_runtime_config
+from dewey_service.performance import instrument_engine, measure
 from dewey_service.registry_access import (
     OPERATION_TEMPLATE,
     POLICY_TEMPLATE,
     TOKEN_TEMPLATE,
+    Principal,
     default_policy,
     maintenance_mode,
     principal,
@@ -42,6 +48,39 @@ from dewey_service.settings import get_settings
 from dewey_service.ui_metadata import resolve_package_version
 
 SERVICE_VERSION = resolve_package_version()
+
+# A second login on Dewey's existing target. Never change the process-wide
+# TapDB context, which also serves ordinary requests and background work.
+_OWY_SHARED_TARGET_FIELDS = (
+    "client_id",
+    "database_name",
+    "engine_type",
+    "host",
+    "hostaddr",
+    "port",
+    "server_port",
+    "region",
+    "cluster_identifier",
+    "ssl",
+    "sslrootcert",
+    "database",
+    "schema_name",
+    "domain_code",
+    "owner_repo_name",
+    "issuance_profile",
+)
+
+
+def lock_advisory_keys(session, keys):
+    """Acquire the existing transaction locks in the caller's stable coordinate order."""
+    if keys:
+        session.execute(
+            text(
+                "SELECT pg_advisory_xact_lock(k) FROM "
+                "(SELECT k FROM unnest(CAST(:keys AS bigint[])) WITH ORDINALITY AS locks(k,n) ORDER BY n) ordered"
+            ),
+            {"keys": keys},
+        )
 
 
 def utc_now_iso() -> str:
@@ -69,6 +108,22 @@ def validate_instance_envelope(payload: Any) -> dict[str, Any]:
     return dict(payload)
 
 
+def _artifact_storage_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Separate submitted producer attribution from TapDB relationships.
+
+    The API accepts opaque identifiers including PubMed IDs. Only an owning
+    registration with a typed target can assert a relationship through XRF
+    lineage. TapDB reserves *_object_euid even when its value is null.
+    """
+    payload = dict(data)
+    identifier = payload.pop("producer_object_euid")
+    if identifier is None:
+        payload.pop("producer_attribution", None)
+    else:
+        payload["producer_attribution"] = {"identifier": identifier}
+    return payload
+
+
 def _parse_template_code(template_code: str) -> tuple[str, str, str, str]:
     parts = template_code.strip("/").split("/")
     if len(parts) != 4:
@@ -76,7 +131,7 @@ def _parse_template_code(template_code: str) -> tuple[str, str, str, str]:
     return parts[0], parts[1], parts[2], parts[3]
 
 
-DEWEY_TEMPLATE_EUID_PREFIX = "DGX"
+HISTORICAL_TEMPLATE_PREFIX = "DGX"
 ARTIFACT_TEMPLATE = "data/artifact/generic/1.0/"
 ARTIFACT_SET_TEMPLATE = "data/artifact_set/generic/1.0/"
 SHARE_TEMPLATE = "access/share/generic/1.0/"
@@ -85,6 +140,7 @@ SHARE_EVENT_TEMPLATE = "operational/share_event/generic/1.0/"
 SHARE_ROOT_TEMPLATE = "access/share_root/generic/1.0/"
 SHARE_REVISION_TEMPLATE = "access/share_revision/generic/1.0/"
 SHARE_ALIAS_TEMPLATE = "access/share_alias/generic/1.0/"
+PREFIX_REVISION_TEMPLATE = "data/prefix_revision/generic/1.0/"
 ARTIFACT_LOCATION_REVISION_TEMPLATE = "data/artifact_location_revision/generic/1.0/"
 EXTERNAL_OBJECT_TEMPLATE = "integration/external_object/generic/1.0/"
 EXTERNAL_OBJECT_RELATION_TEMPLATE = "integration/external_object_relation/generic/1.0/"
@@ -108,6 +164,7 @@ TEMPLATE_DEFINITIONS: tuple[str, ...] = (
     SHARE_REVISION_TEMPLATE,
     SHARE_ALIAS_TEMPLATE,
     ARTIFACT_LOCATION_REVISION_TEMPLATE,
+    PREFIX_REVISION_TEMPLATE,
     EXTERNAL_OBJECT_TEMPLATE,
     EXTERNAL_OBJECT_RELATION_TEMPLATE,
     LITERATURE_SAVE_TEMPLATE,
@@ -129,6 +186,7 @@ BOOT_TEMPLATE_DEFINITIONS: tuple[str, ...] = (
     SHARE_REVISION_TEMPLATE,
     SHARE_ALIAS_TEMPLATE,
     ARTIFACT_LOCATION_REVISION_TEMPLATE,
+    PREFIX_REVISION_TEMPLATE,
     EXTERNAL_OBJECT_TEMPLATE,
     EXTERNAL_OBJECT_RELATION_TEMPLATE,
     LITERATURE_SAVE_TEMPLATE,
@@ -147,31 +205,100 @@ class TapDBBackend:
 
         ensure_tapdb_version()
         cfg = load_runtime_config(settings)
+        self.issuance_profile = profile_from_config(cfg)
         self.config_path = settings.tapdb_config_path
         self.settings = settings
         self.connection = get_db(settings.tapdb_config_path)
         self.connection.app_username = app_username
         self.domain_code = cfg["domain_code"]
+        self.tenant_id = str(cfg.get("tenant_id") or "")
         self.templates = TemplateManager()
         self.factory = InstanceFactory(self.templates, domain_code=self.domain_code)
         self.observability = None
+
+    def _owy_connection(self, actor: Principal, *, commit: bool) -> RuntimeDBConnection:
+        scope = actor.owy_scope
+        if (
+            scope is None
+            or scope.service not in {"owy", "bloom", "ursa"}
+            or not actor.service
+            or not actor.internal
+            or actor.subject != scope.subject
+            or actor.pool_rule_tenant is not None
+            or actor.roles != (("READ_WRITE",) if scope.service == "owy" else ("READ_ONLY",))
+            or actor.tenant_ids != (scope.tenant_id,)
+            or str(actor.registry_tenant) != scope.tenant_id
+            or scope.tenant_id != scope.bloom_tenant_id
+            or (commit and scope.service != "owy")
+        ):
+            raise HTTPException(403, "Invalid OWY revision transaction scope")
+
+        try:
+            path = self.settings.owy_prefix_tapdb_config
+            evaluator = self.settings.pool_rule_evaluator_tapdb_config
+            if (
+                not path
+                or str(Path(path).resolve()) != path
+                or Path(path) == Path(self.config_path).resolve()
+                or (evaluator and Path(path) == Path(evaluator).resolve())
+            ):
+                raise ValueError("Invalid OWY runtime path")
+            connection = get_db(path)
+            # TapDB keeps the effective configuration on the connection
+            # bundle. Inspect that exact binding, without reopening its file.
+            main = self.connection._bundle.cfg
+            cfg = connection._bundle.cfg
+            if (
+                connection._bundle.config_path != path
+                or any(cfg.get(key) != main.get(key) for key in _OWY_SHARED_TARGET_FIELDS)
+                or not cfg["user"]
+                or cfg["user"] == main["user"]
+                or cfg["operator_configured"] is not False
+                or cfg["tenant_id"] != scope.tenant_id
+                or cfg["additional_tenant_ids"] != []
+                or cfg["allow_global_claims"] is not False
+            ):
+                raise ValueError("Invalid OWY runtime binding")
+            return connection
+        except Exception:
+            # Parser diagnostics can contain the private YAML or credential.
+            raise HTTPException(503, "Dedicated OWY database runtime unavailable") from None
 
     @contextmanager
     def session_scope(self, commit: bool = False) -> Generator[Session, None, None]:
         started = monotonic()
         success = False
+        operation = self._operation_label()
         try:
-            connection = get_db(self.config_path)
+            from dewey_service.registry_access import current_principal
+
+            actor = current_principal()
+            read_only = False
+            if actor and actor.owy_scope is not None:
+                connection = self._owy_connection(actor, commit=commit)
+                read_only = actor.owy_scope.service != "owy"
+            elif actor and actor.pool_rule_tenant:
+                path = self.settings.pool_rule_evaluator_tapdb_config
+                if not path or not Path(path).is_absolute() or path == self.config_path:
+                    raise HTTPException(
+                        503, "A dedicated tenant-scoped evaluator database runtime is required"
+                    )
+                connection = get_db(path)
+            else:
+                connection = get_db(self.config_path)
             connection.app_username = self.connection.app_username
             connection.attribution = transaction_attribution(
-                self.settings, self._operation_label(), commit=commit
+                self.settings, operation, commit=commit
             )
-            with connection.session_scope(commit=commit) as session:
-                from dewey_service.performance import instrument_engine
-
+            transaction = (
+                connection.session_scope(commit=False, read_only=True)
+                if read_only
+                else connection.session_scope(commit=commit)
+            )
+            with measure("db_session_ms"), transaction as session:
                 instrument_engine(session.get_bind())
                 yield session
-                success = True
+            success = True
         except RevisionConflict as exc:
             raise HTTPException(
                 409, "TapDB revision conflict; reread and explicitly reconcile the change"
@@ -179,27 +306,42 @@ class TapDBBackend:
         finally:
             if self.observability is not None:
                 self.observability.record_db_operation(
-                    label=self._operation_label(),
+                    label=operation,
                     duration_ms=(monotonic() - started) * 1000,
                     success=success,
                 )
 
-    def lock_external_key(self, session: Session, *, operation: str, key: str) -> None:
-        """Serialize one canonical operation key across service processes."""
-        value = int.from_bytes(
+    @staticmethod
+    def _external_lock_key(operation, key):
+        return int.from_bytes(
             sha256(f"{operation}:{key}".encode()).digest()[:8], "big", signed=True
         )
+
+    def lock_external_key(self, session: Session, *, operation: str, key: str) -> None:
+        """Serialize one canonical operation key across service processes."""
+        value = self._external_lock_key(operation, key)
         session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": value})
 
+    def lock_external_keys(self, session, *, operation, keys):
+        lock_advisory_keys(
+            session, [self._external_lock_key(operation, key) for key in sorted(set(keys))]
+        )
+
     def _operation_label(self) -> str:
-        for frame_info in inspect.stack(context=0):
-            filename = str(frame_info.filename or "")
-            if "/dewey_service/services/" in filename and filename.endswith(".py"):
-                return f"service:{frame_info.function}"
-            if filename.endswith("/dewey_service/service.py"):
-                return f"service:{frame_info.function}"
-            if filename.endswith("/dewey_service/app.py"):
-                return f"app:{frame_info.function}"
+        frame = inspect.currentframe()
+        try:
+            while frame is not None:
+                code = frame.f_code
+                filename = code.co_filename
+                if (
+                    "/dewey_service/services/" in filename and filename.endswith(".py")
+                ) or filename.endswith("/dewey_service/service.py"):
+                    return f"service:{code.co_name}"
+                if filename.endswith("/dewey_service/app.py"):
+                    return f"app:{code.co_name}"
+                frame = frame.f_back
+        finally:
+            del frame
         return "tapdb_session"
 
     def ensure_templates(
@@ -212,8 +354,17 @@ class TapDBBackend:
             template = self.templates.get_template(session, code, domain_code=self.domain_code)
             if template is None:
                 missing.append(code)
-            elif template.instance_prefix != DEWEY_TEMPLATE_EUID_PREFIX:
-                raise RuntimeError(f"Dewey template {code} must retain its DGX instance prefix")
+            elif binding_spec_version(template.euid_spec_version) == HISTORICAL_SPEC_VERSION:
+                # The allocator can change while an immutable v1 template remains active.
+                if template.instance_prefix != HISTORICAL_TEMPLATE_PREFIX:
+                    raise RuntimeError(f"Dewey template {code} must retain its DGX instance prefix")
+            elif (
+                self.issuance_profile.version != 2
+                or not self.issuance_profile.accepts_template_prefix(
+                    template.instance_prefix, coordinate=_parse_template_code(code)[:3]
+                )
+            ):
+                raise RuntimeError(f"Dewey template {code} conflicts with its Meridian 2 role")
         if missing:
             joined = ", ".join(missing)
             raise RuntimeError(
@@ -242,14 +393,23 @@ class TapDBBackend:
         if template is None:
             raise RuntimeError(f"Missing template: {template_code}")
 
+        from dewey_service.registry_access import current_principal
+
+        current = current_principal()
+        # The native allocator reads the owning registration's storage kind
+        # on INSERT. Other metadata can still be finalized after allocation.
+        allocation_properties = self._allocation_properties(template_code, json_addl)
         instance = self.factory.create_instance(
             session=session,
             template_code=template_code,
             name=name,
-            properties={},
+            properties=allocation_properties,
             create_children=False,
+            tenant_id=(current.registry_tenant or current.pool_rule_tenant) if current else None,
         )
         envelope = validate_instance_envelope(instance.json_addl)
+        for key in tuple(allocation_properties):
+            envelope["properties"].pop(key, None)
         payload = {
             **envelope,
             **json_addl,
@@ -278,6 +438,15 @@ class TapDBBackend:
             )
         return instance
 
+    @staticmethod
+    def _allocation_properties(template_code: str, data: dict[str, Any]) -> dict[str, str]:
+        if template_code == ARTIFACT_TEMPLATE and "storage_kind" in data:
+            kind = data["storage_kind"]
+            if kind not in {"prefix", "object"}:
+                raise ValueError("An artifact registration requires storage_kind object or prefix")
+            return {"storage_kind": kind}
+        return {}
+
     def claim_global_instance(
         self, session, *, template_code, identity_key, name, json_addl, command_evidence
     ):
@@ -291,7 +460,7 @@ class TapDBBackend:
             identity_key=identity_key,
             name=name,
             scope=IdentityScope.GLOBAL,
-            properties={},
+            properties=self._allocation_properties(template_code, json_addl),
             command_evidence=command_evidence,
             create_children=False,
         )
@@ -335,6 +504,15 @@ class TapDBBackend:
         self, session, instance, changes, *, expected_revision: int | None = None
     ):
         """Apply the proposal against the revision observed before native locking."""
+        # This is the common write boundary for new registrations, claims and
+        # subsequent edits. Preserve the storage shape of historical records.
+        if (
+            "json_addl" in changes
+            and instance.type == "artifact"
+            and "producer_object_euid" in changes["json_addl"]
+            and "producer_object_euid" not in instance.json_addl
+        ):
+            changes = {**changes, "json_addl": _artifact_storage_payload(changes["json_addl"])}
         expected = instance.record_revision if expected_revision is None else expected_revision
         update_object(
             session,
@@ -371,6 +549,7 @@ class TapDBBackend:
         *,
         template_code: str,
         for_update: bool = False,
+        batch_ancestors: bool = False,
     ):
         template = self.templates.get_template(session, template_code, domain_code=self.domain_code)
         if template is None:
@@ -379,7 +558,9 @@ class TapDBBackend:
             generic_instance.template_uid == template.uid,
             generic_instance.type == template.type,
             generic_instance.is_deleted.is_(False),
-            visibility_clause(session, generic_instance, types=(template.type,)),
+            visibility_clause(
+                session, generic_instance, types=(template.type,), batch_ancestors=batch_ancestors
+            ),
         )
         if for_update:
             query = query.with_for_update()
@@ -420,13 +601,21 @@ class TapDBBackend:
         *,
         template_code: str,
         limit: int = 200,
+        text_filters: dict[str, str] | None = None,
     ) -> list[generic_instance]:
-        query = self._template_query(session, template_code=template_code)
+        query = self._template_query(session, template_code=template_code, batch_ancestors=True)
         if query is None:
+            if template_code == ANOMALY_TEMPLATE:
+                raise HTTPException(503, "Dewey anomaly inventory is unavailable")
             return []
+        for field, value in (text_filters or {}).items():
+            if value:
+                query = query.filter(func.lower(generic_instance.json_addl[field].astext) == value)
         return cast(
             list[generic_instance],
-            query.order_by(generic_instance.created_dt.desc()).limit(limit).all(),
+            query.order_by(generic_instance.created_dt.desc(), generic_instance.uid.desc())
+            .limit(limit)
+            .all(),
         )
 
     def create_lineage(
@@ -437,6 +626,7 @@ class TapDBBackend:
         child: generic_instance,
         relationship_type: str,
         name: str | None = None,
+        properties: dict[str, Any] | None = None,
     ) -> generic_instance_lineage:
         if relationship_type == "artifact_set_member" and not maintenance_mode():
             require_record(self, session, parent, "edit")
@@ -456,7 +646,20 @@ class TapDBBackend:
         if existing is not None:
             return existing
 
-        lineage = generic_instance_lineage(
+        lineage = self._new_lineage(
+            parent, child, relationship_type, name=name, properties=properties
+        )
+        session.add(lineage)
+        session.flush()
+        return lineage
+
+    @staticmethod
+    def _new_lineage(parent, child, relationship_type, *, name=None, properties=None):
+        from dewey_service.registry_access import current_principal
+
+        actor = current_principal()
+        return generic_instance_lineage(
+            tenant_id=(actor.registry_tenant or actor.pool_rule_tenant) if actor else None,
             name=name or f"{parent.euid}->{child.euid}:{relationship_type}",
             polymorphic_discriminator="generic_instance_lineage",
             category="generic",
@@ -464,7 +667,7 @@ class TapDBBackend:
             subtype="instance_lineage",
             version=SERVICE_VERSION,
             bstatus="active",
-            json_addl={"properties": {}},
+            json_addl={"properties": dict(properties or {})},
             is_singleton=False,
             parent_type=parent.polymorphic_discriminator,
             child_type=child.polymorphic_discriminator,
@@ -472,9 +675,73 @@ class TapDBBackend:
             parent_instance_uid=parent.uid,
             child_instance_uid=child.uid,
         )
-        session.add(lineage)
+
+    def visible_artifacts(self, session, *, euids):
+        query = self._template_query(session, template_code=ARTIFACT_TEMPLATE, batch_ancestors=True)
+        if query is None:
+            return {}
+        return {
+            row.euid: row
+            for batch in batched(euids, 500)
+            for row in query.filter(generic_instance.euid.in_(batch))
+        }
+
+    def add_artifact_hierarchy(self, session, pairs):
+        if not pairs:
+            return
+        pairs = list(dict.fromkeys(pairs))
+        records = self.visible_artifacts(session, euids={euid for pair in pairs for euid in pair})
+        from dewey_service.services.artifacts import ARTIFACT_HIERARCHY_RELATIONSHIP
+        from dewey_service.services.base import DeweyNotFoundError
+
+        edges = {}
+        for parent_euid, child_euid in pairs:
+            parent, child = records.get(parent_euid), records.get(child_euid)
+            if parent is None or child is None:
+                raise DeweyNotFoundError(
+                    f"Artifact not found: {parent_euid if parent is None else child_euid}"
+                )
+            edges[(parent.uid, child.uid)] = parent, child
+        lineage = generic_instance_lineage
+        present = set()
+        for batch in batched(edges, 500):
+            rows = session.query(lineage.parent_instance_uid, lineage.child_instance_uid).filter(
+                lineage.relationship_type == ARTIFACT_HIERARCHY_RELATIONSHIP,
+                lineage.is_deleted.is_(False),
+                tuple_(lineage.parent_instance_uid, lineage.child_instance_uid).in_(batch),
+            )
+            present.update(rows)
+        session.add_all(
+            [
+                self._new_lineage(parent, child, ARTIFACT_HIERARCHY_RELATIONSHIP)
+                for edge, (parent, child) in edges.items()
+                if edge not in present
+            ]
+        )
         session.flush()
-        return lineage
+
+    def populate_new_artifact_set(self, session, artifact_set, member_euids):
+        """Populate the set just allocated by this transaction through its native access policy."""
+        from dewey_service.services.base import DeweyNotFoundError
+
+        keys = list(dict.fromkeys(member_euids))
+        if not keys:
+            return
+        children = self.visible_artifacts(session, euids=keys)
+        for euid in keys:
+            if euid not in children:
+                raise DeweyNotFoundError(f"Artifact not found: {euid}")
+        if not maintenance_mode():
+            require_record(self, session, artifact_set, "edit")
+            if any(child.bstatus == "archived" for child in children.values()):
+                raise HTTPException(410, "This Dewey registration is archived")
+        session.add_all(
+            [
+                self._new_lineage(artifact_set, children[euid], "artifact_set_member")
+                for euid in keys
+            ]
+        )
+        session.flush()
 
     def delete_lineage(
         self,
@@ -509,6 +776,10 @@ class TapDBBackend:
         parent: generic_instance,
         relationship_type: str | None = None,
     ) -> list[generic_instance]:
+        if relationship_type == "artifact_set_member":
+            return self.list_children_many(
+                session, parents=[parent], relationship_type=relationship_type
+            )[parent.uid]
         query = (
             session.query(generic_instance)
             .join(
@@ -533,7 +804,7 @@ class TapDBBackend:
         grouped = {parent.uid: [] for parent in parents}
         if not grouped:
             return grouped
-        rows = (
+        query = (
             session.query(generic_instance_lineage.parent_instance_uid, generic_instance)
             .join(
                 generic_instance,
@@ -544,13 +815,23 @@ class TapDBBackend:
                 generic_instance_lineage.relationship_type == relationship_type,
                 generic_instance_lineage.is_deleted.is_(False),
                 generic_instance.is_deleted.is_(False),
-                visibility_clause(session, generic_instance),
             )
-            .all()
         )
-        for parent_uid, child in rows:
+        if relationship_type == "artifact_set_member":
+            query = query.filter(
+                generic_instance.type == "artifact",
+                visibility_clause(
+                    session, generic_instance, types=("artifact",), batch_ancestors=True
+                ),
+            )
+        else:
+            query = query.filter(visibility_clause(session, generic_instance))
+        seen = set()
+        for parent_uid, child in query.all():
             # Match ORM entity-query deduplication when duplicate edges exist.
-            if all(existing.uid != child.uid for existing in grouped[parent_uid]):
+            identity = (parent_uid, child.uid)
+            if identity not in seen:
+                seen.add(identity)
                 grouped[parent_uid].append(child)
         return grouped
 
@@ -624,6 +905,8 @@ class TapDBBackend:
 
 def normalize_instance_payload(instance: generic_instance) -> dict[str, Any]:
     payload = validate_instance_envelope(instance.json_addl)
+    if "producer_attribution" in payload and instance.type == "artifact":
+        payload["producer_object_euid"] = payload.pop("producer_attribution")["identifier"]
     if not payload.get("euid"):
         payload["euid"] = instance.euid
     if not payload.get("name"):

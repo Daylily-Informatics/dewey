@@ -5,18 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dewey-service"
 dynamic = ["version"]
-description = "LSMC Dewey canonical artifact registry service"
+description = "Dewey scientific artifact registry and delivery service"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "boto3>=1.43.92",
     "bandit[toml]>=1.8.0",
-    "cli-core-yo==2.1.1",
+    "cli-core-yo==3.0.3",
     "build>=1.2.0",
     "cryptography>=42.0.0",
-    "daylily-tapdb[aurora,gui] @ git+https://github.com/Daylily-Informatics/daylily-tapdb.git@11.0.9",
-    "meridian-euid==0.4.8",
-    "daylily-auth-cognito==2.1.5",
+    "daylily-tapdb[aurora,gui]==19.0.3",
+    "daylily-auth-cognito[web,cli]==4.1.0",
     "djlint",
     "fastapi>=0.115.0",
     "httpx>=0.27.0",
@@ -29,6 +28,8 @@ dependencies = [
     "pre-commit>=3.8.0",
     "pydantic>=2.9.0",
     "pydantic-settings>=2.5.0",
+    "pypdfium2==5.15.2",
+    "Pillow==13.0.0",
     "pytest>=8.0.0",
     "pytest-cov>=4.1.0",
     "pytest-playwright>=0.4.4",
@@ -48,7 +49,7 @@ dewey = "dewey_service.cli:main"
 include = ["dewey_service*"]
 
 [tool.setuptools.package-data]
-dewey_service = ["etc/*.yaml", "etc/*.json", "templates/*.html", "static/*"]
+dewey_service = ["etc/*.yaml", "etc/*.json", "templates/*.html", "templates/tapdb/*.html", "static/*"]
 
 [tool.setuptools_scm]
 local_scheme = "no-local-version"

@@ -15,12 +15,62 @@ from typing import Any
 
 from fastapi import Request
 from sqlalchemy import text
+from starlette.routing import Route
 
 from dewey_service.schema_drift import load_schema_drift_payload
 from dewey_service.settings import Settings
 
 CONTRACT_VERSION = "v3"
 SERVICE_NAME = "dewey"
+DOCUMENTATION_CONTRACT = "dayhoff.documentation.v1"
+
+
+def documentation(version: str) -> dict[str, Any]:
+    """Publish only selected, release-owned content for the Kahlo library."""
+    return {
+        "contract_version": DOCUMENTATION_CONTRACT,
+        "service": SERVICE_NAME,
+        "version": version,
+        "documents": [
+            {
+                "id": "trace-storage-revisions",
+                "title": "Trace a sequencing output to its stored revision",
+                "summary": "Distinguish the source registration from a transferred copy.",
+                "body": (
+                    "Start with the revision recorded on the run or analysis. Inspect its "
+                    "prefix, revision evidence and authorized lineage in Graph Explorer. "
+                    "Choose Explore loaded lineage to trace the loaded objects. For a "
+                    "transfer, follow the Bloom attempt to the registered transferred data. "
+                    "A failed attempt supplies history only. Direct S3 arrival can reuse "
+                    "the source registration without a transfer. Keep the revision ID in "
+                    "the handoff so later storage changes cannot select different inputs."
+                ),
+            },
+        ],
+        "glossary": [
+            {
+                "id": "prefix",
+                "term": "Prefix",
+                "definition": "A registered storage location that groups output files.",
+            },
+            {
+                "id": "prefix-revision",
+                "term": "Prefix revision",
+                "definition": (
+                    "An immutable registration of one observed state of a prefix, with "
+                    "its own identity and evidence. Storage protection is a separate policy."
+                ),
+            },
+            {
+                "id": "file-version",
+                "term": "File version",
+                "definition": (
+                    "One registered version of a file. Each registered version has its own "
+                    "identity within the file history."
+                ),
+            },
+        ],
+    }
 
 
 def _utcnow() -> datetime:
@@ -42,6 +92,12 @@ def _percentile(values: list[float], quantile: float) -> float:
 def hash_identifier(value: str) -> str:
     payload = str(value or "").encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _age_seconds(observed_at):
+    if observed_at is None:
+        return None
+    return max(0.0, (_utcnow() - datetime.fromisoformat(observed_at)).total_seconds())
 
 
 def _status_for_projection(projection: "ProjectionMetadata", ready_status: str) -> str:
@@ -71,6 +127,7 @@ class ProjectionMetadata:
             "stale": self.stale,
             "observed_at": self.observed_at,
             "last_synced_at": self.last_synced_at,
+            "source_age_seconds": _age_seconds(self.observed_at),
             "detail": self.detail,
         }
 
@@ -187,7 +244,6 @@ class DeweyObservabilityStore:
         self._configured_dependencies: tuple[str, ...] = tuple()
         self._observed_dependencies: set[str] = set()
         self._schema_drift = load_schema_drift_payload(settings)
-        self._obs_services_snapshot = self._build_obs_services_snapshot()
 
     @property
     def started_at(self) -> str:
@@ -201,6 +257,12 @@ class DeweyObservabilityStore:
                 {"path": "/readyz", "auth": "none", "kind": "readiness"},
                 {"path": "/health", "auth": "operator_or_service_token", "kind": "summary"},
                 {"path": "/obs_services", "auth": "operator_or_service_token", "kind": "discovery"},
+                {
+                    "path": "/obs_documentation",
+                    "auth": "operator_or_service_token",
+                    "kind": "documentation",
+                    "contract_version": DOCUMENTATION_CONTRACT,
+                },
                 {"path": "/api_health", "auth": "operator_or_service_token", "kind": "api_rollup"},
                 {
                     "path": "/endpoint_health",
@@ -212,12 +274,12 @@ class DeweyObservabilityStore:
                 {"path": "/auth_health", "auth": "operator_or_service_token", "kind": "auth"},
                 {
                     "path": "/api/anomalies",
-                    "auth": "operator_or_service_token",
+                    "auth": "bearer_token",
                     "kind": "anomaly_list",
                 },
                 {
                     "path": "/api/anomalies/{anomaly_id}",
-                    "auth": "operator_or_service_token",
+                    "auth": "bearer_token",
                     "kind": "anomaly_detail",
                 },
             ],
@@ -228,79 +290,18 @@ class DeweyObservabilityStore:
                 "configured_services": list(self._configured_dependencies),
                 "observed_services": sorted(self._observed_dependencies),
             },
-            "observed_at": self._started_at,
         }
 
     def projection(
         self, *, observed_at: str | None = None, detail: str | None = None
     ) -> ProjectionMetadata:
-        seen_at = observed_at or self._started_at
         return ProjectionMetadata(
-            state="ready",
-            stale=False,
-            observed_at=seen_at,
-            last_synced_at=seen_at,
-            detail=detail,
+            state="ready" if observed_at else "unknown",
+            stale=observed_at is None,
+            observed_at=observed_at,
+            last_synced_at=observed_at,
+            detail=detail if observed_at else "No source observation available",
         )
-
-    def add_obs_services_fragment(
-        self,
-        *,
-        endpoints: list[dict[str, Any]] | None = None,
-        extensions: list[str] | None = None,
-        capabilities: list[str] | None = None,
-        external_ref_models: list[str] | None = None,
-        contract_version: str = "",
-        dag_v2: dict[str, Any] | None = None,
-    ) -> None:
-        """Merge additional discoverable service metadata into `/obs_services`."""
-
-        snapshot = self._obs_services_snapshot
-        known_endpoints = {
-            (str(item.get("path") or ""), str(item.get("kind") or ""))
-            for item in snapshot.get("endpoints") or []
-            if isinstance(item, dict)
-        }
-        for item in endpoints or []:
-            key = (str(item.get("path") or ""), str(item.get("kind") or ""))
-            if key in known_endpoints:
-                continue
-            snapshot.setdefault("endpoints", []).append(dict(item))
-            known_endpoints.add(key)
-
-        known_extensions = {str(item) for item in snapshot.get("extensions") or []}
-        for item in extensions or []:
-            normalized = str(item or "").strip()
-            if not normalized or normalized in known_extensions:
-                continue
-            snapshot.setdefault("extensions", []).append(normalized)
-            known_extensions.add(normalized)
-
-        known_capabilities = {str(item) for item in snapshot.get("capabilities") or []}
-        for item in capabilities or []:
-            normalized = str(item or "").strip()
-            if not normalized or normalized in known_capabilities:
-                continue
-            snapshot.setdefault("capabilities", []).append(normalized)
-            known_capabilities.add(normalized)
-
-        known_external_ref_models = {
-            str(item) for item in snapshot.get("external_ref_models") or []
-        }
-        for item in external_ref_models or []:
-            normalized = str(item or "").strip()
-            if not normalized or normalized in known_external_ref_models:
-                continue
-            snapshot.setdefault("external_ref_models", []).append(normalized)
-            known_external_ref_models.add(normalized)
-
-        normalized_contract_version = str(contract_version or "").strip()
-        if normalized_contract_version:
-            snapshot["tapdb_dag_contract_version"] = normalized_contract_version
-
-        if dag_v2 is not None:
-            snapshot["dag_v2"] = dict(dag_v2)
-        snapshot["observed_at"] = _utcnow_iso()
 
     def record_http_request(
         self,
@@ -334,16 +335,16 @@ class DeweyObservabilityStore:
         )
         rollup.record(duration_ms=duration_ms, success=success)
 
-    def record_db_probe(self, *, status: str, latency_ms: float, detail: str) -> None:
-        self._db_probes.appendleft(
-            {
-                "status": status,
-                "latency_ms": round(float(latency_ms), 3),
-                "detail": detail,
-                "fingerprint": hash_identifier(detail),
-                "observed_at": _utcnow_iso(),
-            }
-        )
+    def record_db_probe(self, *, status: str, latency_ms: float, detail: str) -> dict[str, Any]:
+        probe = {
+            "status": status,
+            "latency_ms": round(float(latency_ms), 3),
+            "detail": detail,
+            "fingerprint": hash_identifier(detail),
+            "observed_at": _utcnow_iso(),
+        }
+        self._db_probes.appendleft(probe)
+        return probe
 
     def record_auth_event(
         self,
@@ -364,21 +365,16 @@ class DeweyObservabilityStore:
         self._auth_recent.appendleft(event)
         self._auth_status_counts[status] += 1
 
-    def health_snapshot(self) -> dict[str, Any]:
-        latest_db = self.latest_db_probe()
+    def health_snapshot(self, *, database: dict[str, Any]) -> dict[str, Any]:
         latest_auth = self._auth_recent[0] if self._auth_recent else None
-        database_status = str((latest_db or {}).get("status") or "unknown")
-        overall_status = "ok" if database_status in {"ok", "unknown"} else "degraded"
+        status = database["status"]
         return {
-            "status": overall_status,
+            "status": status if status in {"ok", "unknown"} else "degraded",
             "checks": {
                 "process": {"status": "ok", "observed_at": _utcnow_iso()},
-                "database": latest_db
-                or {
-                    "status": "unknown",
-                    "latency_ms": None,
-                    "detail": None,
-                    "observed_at": None,
+                "database": {
+                    **database,
+                    "source_age_seconds": _age_seconds(database["observed_at"]),
                 },
                 "auth": {
                     "status": str((latest_auth or {}).get("status") or "unknown"),
@@ -387,19 +383,38 @@ class DeweyObservabilityStore:
                         self.settings.cognito_domain and self.settings.cognito_app_client_id
                     ),
                     "observed_at": (latest_auth or {}).get("observed_at"),
+                    "source_age_seconds": _age_seconds((latest_auth or {}).get("observed_at")),
                 },
             },
         }
 
-    def obs_services_snapshot(self) -> tuple[ProjectionMetadata, dict[str, Any]]:
-        snapshot = dict(self._obs_services_snapshot)
-        observed_at = str(snapshot.get("observed_at") or self._started_at)
-        return self.projection(observed_at=observed_at), snapshot
+    def obs_services_snapshot(self, app) -> tuple[ProjectionMetadata, dict[str, Any]]:
+        """Evaluate the registered GET routes and the running TapDB mount for this read."""
+        from dewey_service.integrations.tapdb_ui import dewey_tapdb_obs_services_fragment
+
+        registered = {
+            route.path
+            for route in app.routes
+            if isinstance(route, Route) and route.methods and "GET" in route.methods
+        }
+        snapshot = self._build_obs_services_snapshot()
+        snapshot["endpoints"] = [
+            entry for entry in snapshot["endpoints"] if entry["path"] in registered
+        ]
+        # DAG v2 owns its own routes and contract, including non-GET methods.
+        fragment = dewey_tapdb_obs_services_fragment(app)
+        snapshot["endpoints"].extend(fragment["endpoints"])
+        snapshot["extensions"].extend(fragment["extensions"])
+        snapshot["capabilities"] = fragment["capabilities"]
+        snapshot["external_ref_models"] = fragment["external_ref_models"]
+        snapshot["tapdb_dag_contract_version"] = fragment["contract_version"]
+        snapshot["dag_v2"] = fragment["dag_v2"]
+        return self.projection(observed_at=_utcnow_iso()), snapshot
 
     def api_health(self) -> tuple[ProjectionMetadata, list[dict[str, Any]]]:
         families = [rollup.to_dict() for rollup in self._family_rollups.values()]
         families.sort(key=lambda item: (-int(item["request_count"]), item["family"]))
-        observed_at = families[0]["observed_at"] if families else self._started_at
+        observed_at = max((item["observed_at"] for item in families), default=None)
         return self.projection(observed_at=observed_at), families
 
     def endpoint_health(
@@ -411,11 +426,7 @@ class DeweyObservabilityStore:
         )
         total = len(items)
         sliced = items[offset : offset + limit]
-        observed_at = (
-            sliced[0]["observed_at"]
-            if sliced
-            else (items[0]["observed_at"] if items else self._started_at)
-        )
+        observed_at = max((item["observed_at"] for item in items), default=None)
         return self.projection(observed_at=observed_at), {
             "total": total,
             "offset": offset,
@@ -427,16 +438,14 @@ class DeweyObservabilityStore:
         return dict(self._db_probes[0]) if self._db_probes else None
 
     def db_health(self) -> tuple[ProjectionMetadata, dict[str, Any]]:
-        latest = dict(self._db_probes[0]) if self._db_probes else None
+        latest = self.latest_db_probe()
         recent = [rollup.to_dict() for rollup in self._db_rollups.values()]
         recent.sort(
             key=lambda item: (-float(item["p95_ms"]), -int(item["request_count"]), item["label"])
         )
         hottest = sorted(recent, key=lambda item: (-int(item["request_count"]), item["label"]))[:5]
         slowest = sorted(recent, key=lambda item: (-float(item["p95_ms"]), item["label"]))[:5]
-        observed_at = (latest or {}).get("observed_at") or (
-            recent[0]["observed_at"] if recent else self._started_at
-        )
+        observed_at = (latest or {}).get("observed_at")
         return self.projection(observed_at=observed_at), {
             "status": str((latest or {}).get("status") or "unknown"),
             "latest": latest,
@@ -451,7 +460,7 @@ class DeweyObservabilityStore:
         recent = list(self._auth_recent)
         status_counts = dict(self._auth_status_counts)
         latest = recent[0] if recent else None
-        observed_at = str((latest or {}).get("observed_at") or self._started_at)
+        observed_at = (latest or {}).get("observed_at")
         return self.projection(observed_at=observed_at), {
             "status": str((latest or {}).get("status") or "unknown"),
             "mode": str((latest or {}).get("mode") or "unknown"),
@@ -489,6 +498,7 @@ def classify_family(route_template: str) -> str:
         "/healthz",
         "/readyz",
         "/obs_services",
+        "/obs_documentation",
         "/api_health",
         "/endpoint_health",
         "/db_health",
@@ -607,6 +617,7 @@ def build_obs_services_payload(
         request,
         status=_status_for_projection(projection, str(snapshot.get("status") or "ok")),
     )
+    payload["observed_at"] = projection.observed_at
     payload["endpoints"] = list(snapshot.get("endpoints") or [])
     payload["extensions"] = list(snapshot.get("extensions") or [])
     payload["dependencies"] = dict(snapshot.get("dependencies") or {})
@@ -621,6 +632,16 @@ def build_obs_services_payload(
     if snapshot.get("dag_v2"):
         payload["dag_v2"] = dict(snapshot["dag_v2"])
     payload["projection"] = projection.model_dump()
+    return payload
+
+
+def build_anomaly_inventory_payload(
+    request: Request, *, items: list[dict[str, Any]], has_more: bool
+) -> dict[str, Any]:
+    """Time the completed scoped inventory read, independently of occurrence times."""
+    payload = base_frame(request, status="ok")
+    payload["projection"] = _probe_projection(payload["observed_at"]).model_dump()
+    payload.update(items=items, total=len(items), has_more=has_more)
     return payload
 
 

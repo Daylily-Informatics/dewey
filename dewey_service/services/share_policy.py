@@ -69,7 +69,16 @@ def recipient_matches(grant: dict, email: str) -> bool:
     if not email or email.count("@") != 1:
         return False
     if grant["recipient_type"] == "registered":
-        return True
+        from dewey_service.registry_access import is_staff_email, principal
+        from dewey_service.share_context import current_share_audit_context
+
+        actor = principal()
+        return (
+            current_share_audit_context().get("trusted_tailnet") is True
+            and actor.email_verified
+            and not actor.recipient_only
+            and is_staff_email(email)
+        )
     recipient = grant["recipient"]
     if grant["recipient_type"] == "email":
         return email == recipient
@@ -95,9 +104,13 @@ def normalize_grants(
             "expires_at",
             "target_euids",
             "grant_euid",
+            "max_accesses",
             "recipient_status",
         }:
             raise ValueError("Unsupported grant fields")
+        limit = value.get("max_accesses")
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("max_accesses must be a positive integer")
         kind, recipient = (
             value.get("recipient_type"),
             str(value.get("recipient") or "").strip().lower(),
@@ -141,6 +154,8 @@ def normalize_grants(
         result.append(
             {
                 "recipient_type": kind,
+                **({"grant_euid": value["grant_euid"]} if value.get("grant_euid") else {}),
+                **({"max_accesses": limit} if "max_accesses" in value else {}),
                 "recipient": recipient,
                 "include_subdomains": value.get("include_subdomains", False),
                 "include_patterns": patterns(value.get("include_patterns"), default=["**"]),
@@ -216,15 +231,29 @@ def normalized_policy(data, *, share_expiry, member_euids):
         raise ValueError(
             "report_bundle_root must be an exact relative directory ending with / or empty"
         )
+    bundles = data.get("report_bundles", {})
+    if (
+        not isinstance(bundles, dict)
+        or set(bundles) - set(member_euids)
+        or any(not isinstance(v, dict) for v in bundles.values())
+    ):
+        raise ValueError("Report bundles must describe persisted share targets")
+    if bundles and content_mode != "www":
+        raise ValueError("Report bundles require a WWW share")
     denied = data.get("denied_emails", [])
     if not isinstance(denied, list) or any(
         not isinstance(e, str) or e.count("@") != 1 for e in denied
     ):
         raise ValueError("denied_emails must contain email addresses")
+    read_mode = data.get("read_mode")
+    if read_mode is not None and read_mode not in {"follow", "warn", "locked"}:
+        raise ValueError("Select Follow, Warn or Locked")
     return {
         "schema_version": SCHEMA_VERSION,
+        **({"read_mode": read_mode} if read_mode is not None else {}),
         "audience": audience,
         "content_mode": content_mode,
+        "report_bundles": bundles,
         "report_entrypoint": entrypoint if content_mode == "www" else None,
         "report_bundle_root": bundle if content_mode == "www" else "",
         "include_patterns": patterns(data.get("include_patterns"), default=["**"]),

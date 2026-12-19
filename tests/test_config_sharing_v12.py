@@ -24,7 +24,7 @@ def fixtures(tmp_path, monkeypatch):
                 "service_token": "retained-service-token",
                 "login_url": "https://login.example.test/auth/login",
                 "handoff_exchange_url": "https://login.example.test/auth/handoff/consume",
-                "callback_url": "https://dewey.example.test/auth/lsmc/callback",
+                "callback_url": "https://dewey.example.test/auth/daylily/callback",
                 "logout_url": "https://login.example.test/auth/logout",
                 "ca_bundle": "",
             },

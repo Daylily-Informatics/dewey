@@ -1,13 +1,14 @@
 <!doctype html>
 {% from "_chrome.html" import environment_chrome, page_footer %}
 {% import "_artifact_links.html" as artifact_links %}
-<html lang="en" data-lsmc-service="dewey" data-theme="dark">
+<html lang="en" data-daylily-service="dewey" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Dewey Artifacts</title>
     <link rel="icon" href="{{ static_url('favicon.svg') }}" type="image/svg+xml" />
     <link rel="stylesheet" href="{{ static_url('console.css') }}" />
+    <script defer src="{{ static_url('share-forms.js') }}"></script>
   </head>
   <body>
     {{ environment_chrome(deployment, region, show_environment_chrome|default(true)) }}
@@ -342,7 +343,7 @@
                     </div>
                     <div class="field">
                       <label for="run_owner_email">Owner Email</label>
-                      <input id="run_owner_email" name="owner_email" type="email" value="{{ run_prefix_form.get('owner_email', profile.email) }}" placeholder="johnm@lsmc.com" />
+                      <input id="run_owner_email" name="owner_email" type="email" value="{{ run_prefix_form.get('owner_email', profile.email) }}" placeholder="owner@example.org" />
                     </div>
                     <div class="field">
                       <label for="run_id">Run ID Override</label>
@@ -523,7 +524,7 @@
                 <div class="panel-header">
                   <div>
                     <h3>Artifact Results</h3>
-                    <div class="panel-copy">Select files to download, issue quick presigned links, or create an artifact set.</div>
+                    <div class="panel-copy">Select files to download, create personal download links, or create an artifact set.</div>
                   </div>
                 </div>
                 <div class="results-meta">
@@ -598,13 +599,13 @@
                       </section>
 
                       <section class="panel" style="padding: 0.9rem 1rem; background: rgba(11, 17, 32, 0.78);">
-                        <h3 style="margin-top: 0;">Quick Presigned Links</h3>
+                        <h3 style="margin-top: 0;">Personal download links</h3>
                         <div class="field">
-                          <label for="share_ttl_hours">TTL Hours</label>
-                          <input id="share_ttl_hours" name="share_ttl_hours" type="number" min="1" value="24" />
+                          <label for="share_ttl_hours">Access duration in hours</label>
+                          <input id="share_ttl_hours" name="share_ttl_hours" type="number" min="1" max="8760" value="24" />
                         </div>
                         <div class="form-actions">
-                          <button class="button" type="submit" formaction="/artifacts/share">Generate Links</button>
+                          <button class="button" type="submit" data-create-links data-email="{{ profile.email|e }}">Generate Links</button>
                         </div>
                       </section>
 
@@ -817,7 +818,7 @@
               <a class="button button-primary" href="/search?scope=artifact_set">Open Search v2</a>
 
               {% if artifact_set_search_result["items"] %}
-              <form method="post" action="/artifacts/sets/share" style="margin-top: 1rem;">
+              <form method="post" data-share-form="personal-set" data-email="{{ profile.email|e }}" style="margin-top: 1rem;">
                 <input type="hidden" name="artifact_set_search_form_state" value="{{ artifact_set_search_form_json|e }}" />
                 <div class="table-wrap">
                   <table data-sortable>
@@ -847,43 +848,19 @@
                   </table>
                 </div>
                 <div class="panel" style="padding: 0.9rem 1rem; margin-top: 1rem; background: rgba(11, 17, 32, 0.78);">
-                  <h3 style="margin-top: 0;">Share Selected Artifact Set</h3>
+                  <h3 style="margin-top: 0;">Create a personal download link for this set</h3>
                   <div class="form-grid">
                     <div class="field">
-                      <label for="share_transport">Transport</label>
-                      <select id="share_transport" name="share_transport" data-share-transport>
-                        <option value="presigned_s3">presigned URLs</option>
-                        <option value="rclone_http">rclone HTTP</option>
-                        <option value="rclone_sftp">rclone SFTP</option>
-                      </select>
+                      <input type="hidden" name="share_transport" value="gateway" />
+                      <div class="note">Sign in to Dewey to use this link. Only your account will have access.</div>
                     </div>
                     <div class="field">
                       <label for="share_duration_days">Duration Days</label>
-                      <input id="share_duration_days" name="share_duration_days" type="number" min="1" step="1" value="1" />
-                    </div>
-                    <div class="field" data-share-config>
-                      <label for="share_bucket">Bucket</label>
-                      <input id="share_bucket" name="share_bucket" type="text" placeholder="managed-bucket" />
-                    </div>
-                    <div class="field" data-share-config>
-                      <label for="share_host">Host</label>
-                      <input id="share_host" name="share_host" type="text" value="0.0.0.0" />
-                    </div>
-                    <div class="field" data-share-config>
-                      <label for="share_port">Port</label>
-                      <input id="share_port" name="share_port" type="number" value="8080" />
-                    </div>
-                    <div class="field" data-share-config>
-                      <label for="share_user">User</label>
-                      <input id="share_user" name="share_user" type="text" value="user" />
-                    </div>
-                    <div class="field" data-share-config>
-                      <label for="share_password">Password</label>
-                      <input id="share_password" name="share_password" type="text" value="passwd" />
+                      <input id="share_duration_days" name="share_duration_days" type="number" min="1" max="365" step="1" value="1" />
                     </div>
                   </div>
                   <div class="form-actions">
-                    <button class="button button-primary" type="submit">Share Set</button>
+                    <button class="button button-primary" type="submit">Create download link</button>
                   </div>
                 </div>
               </form>
@@ -1014,17 +991,6 @@
         });
       }
 
-      function syncShareTransport() {
-        const mode = document.querySelector("[data-share-transport]");
-        if (!mode) {
-          return;
-        }
-        const show = mode.value !== "presigned_s3";
-        document.querySelectorAll("[data-share-config]").forEach((node) => {
-          node.style.display = show ? "" : "none";
-        });
-      }
-
       function bindToggleAll() {
         document.querySelectorAll("[data-toggle-all]").forEach((toggle) => {
           toggle.addEventListener("change", () => {
@@ -1047,17 +1013,13 @@
         if (groupingMode) {
           groupingMode.addEventListener("change", syncGroupingMode);
         }
-        const shareTransport = document.querySelector("[data-share-transport]");
-        if (shareTransport) {
-          shareTransport.addEventListener("change", syncShareTransport);
-        }
         syncGroupingMode();
-        syncShareTransport();
         bindToggleAll();
         bindFileDialogButtons();
         bindFileSelectionLabels();
       });
     </script>
-    <script src="{{ static_url('lsmc_ui.js') }}"></script>
+    <script src="{{ static_url('dayhoff_typography.js') }}"></script>
+    <script src="{{ static_url('daylily_ui.js') }}"></script>
   </body>
 </html>

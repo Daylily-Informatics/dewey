@@ -22,6 +22,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from dewey_service.audit import authenticated_user_email_context
+from dewey_service.multiqc_bundle import GOOGLE_FONTS_CSS, GOOGLE_FONTS_FILES
 from dewey_service.preview_sessions import (
     binding_principal,
     current_session_binding,
@@ -114,6 +115,7 @@ def _live_context(service, settings, session, row):
     if len(targets) != 1 or len(shares) != 1:
         raise HTTPException(409, "Preview source relationship unavailable")
     from dewey_service.services.share_expiry import validate_activation_generation
+
     validate_activation_generation(data, normalize_instance_payload(shares[0]))
     return data, binding, bindings[0].euid, shares[0].euid, targets[0].euid
 
@@ -187,8 +189,9 @@ def _report_csp(settings, *, nonce=None):
     # navigation remains blocked by form-action below.
     return (
         "sandbox allow-scripts allow-same-origin allow-forms allow-downloads; default-src 'none'; "
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+        f"style-src 'self' 'unsafe-inline' {GOOGLE_FONTS_CSS}/css {GOOGLE_FONTS_CSS}/css2; "
+        f"img-src 'self' data: blob:; font-src 'self' data: {GOOGLE_FONTS_FILES}; connect-src 'self'; "
         "worker-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; "
         "navigate-to 'self'; "
         f"frame-ancestors {settings.share_application_origin}"
@@ -231,7 +234,10 @@ def report_entry_page(request, resolved, receipt):
         },
         separators=(",", ":"),
     ).replace("<", "\\u003c")
-    script = (Path(__file__).parent / "static" / "report-section-host.js").read_text() + "\n" + """
+    script = (
+        (Path(__file__).parent / "static" / "report-section-host.js").read_text()
+        + "\n"
+        + """
 const config = CONFIG;
 const frame = document.getElementById('report');
 const status = document.getElementById('status');
@@ -282,14 +288,16 @@ async function post(path, body) {
   frame.src=challenge.href;
 })().catch(reportError);
 """.replace("CONFIG", config, 1)
+    )
     title = html.escape(resolved.get("name") or "Shared report")
     content = (
         f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<link rel="stylesheet" href="/recipient/account?view=appearance.css">'
         f'<title>{title} · Dewey</title><style nonce="{nonce}">'
-        "html{height:100%}body{margin:0;height:100dvh;display:flex;flex-direction:column;overflow:hidden;font:15px system-ui}"
+        "html{height:100%}body{margin:0;height:100dvh;display:flex;flex-direction:column;overflow:hidden;font:calc(15px + var(--dayhoff-font-offset, 0px)) system-ui}"
         "header{flex:0 0 auto;display:flex;align-items:flex-start;gap:12px;padding:8px 12px;border-bottom:1px solid #dfe6e0}"
-        "header[hidden]{display:none}.notice-text{flex:1;min-width:0}h1{font-size:14px;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
-        "#status{font-size:12px;margin:3px 0 0;overflow-wrap:anywhere}#dismiss-notice{flex:0 0 auto;border:0;background:transparent;padding:0 4px;font:22px system-ui;cursor:pointer}"
+        "header[hidden]{display:none}.notice-text{flex:1;min-width:0}h1{font-size:calc(14px + var(--dayhoff-font-offset, 0px));margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+        "#status{font-size:calc(12px + var(--dayhoff-font-offset, 0px));margin:3px 0 0;overflow-wrap:anywhere}#dismiss-notice{flex:0 0 auto;border:0;background:transparent;padding:0 4px;font:calc(22px + var(--dayhoff-font-offset, 0px)) system-ui;cursor:pointer}"
         "iframe{display:block;width:100%;flex:1 1 0;min-height:0;border:0}iframe[hidden]{display:none}</style>"
         f'<header id="report-notice"><div class="notice-text"><h1 title="{title}">{title}</h1><p id="status" role="status">Opening your authorized report…</p></div>'
         '<button id="dismiss-notice" type="button" aria-label="Dismiss report notice">×</button></header>'
@@ -303,7 +311,7 @@ async function post(path, body) {
         "Cache-Control": "no-store",
         "Referrer-Policy": "strict-origin",
         "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+        "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}' {settings.share_application_origin}/recipient/account; "
         f"connect-src 'self'; frame-src {content_origin}; form-action {content_origin}; frame-ancestors 'none'; base-uri 'none'",
         "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
     }
@@ -361,7 +369,9 @@ def attach_report_preview(app, router, service):
             expires = _context_expiry(now, receipt["expires_at"], session_data["expires_at"])
             share = service._canonical_share(session, share_euid)
             if normalize_instance_payload(share)["policy_revision"] != receipt["policy_revision"]:
-                raise HTTPException(409, "Share policy changed before preview creation; reopen from Dewey")
+                raise HTTPException(
+                    409, "Share policy changed before preview creation; reopen from Dewey"
+                )
             target_row = next(
                 (v for v in service._share_members(session, share) if v.euid == target), None
             )
@@ -379,7 +389,9 @@ def attach_report_preview(app, router, service):
                     "bundle_root": root,
                     "report_relative_key": relative,
                     "object_only": not relative,
-                    "share_activation_generation": normalize_instance_payload(share).get("activation_generation", 0),
+                    "share_activation_generation": normalize_instance_payload(share).get(
+                        "activation_generation", 0
+                    ),
                     "created_at": utc_now_iso(),
                     "expires_at": expires.isoformat(),
                 },
@@ -392,6 +404,12 @@ def attach_report_preview(app, router, service):
             )
             service.backend.create_lineage(
                 session, parent=target_row, child=row, relationship_type="preview_target"
+            )
+            grant = next(
+                g for g in service._share_grants(session, share) if g.euid == receipt["grant_euid"]
+            )
+            service.backend.create_lineage(
+                session, parent=grant, child=row, relationship_type="preview_grant"
             )
             context_euid = row.euid
         service.append_share_event(
@@ -561,6 +579,10 @@ def attach_report_preview(app, router, service):
             with service.backend.session_scope(commit=False) as session:
                 row, (data, binding, _, share, target) = _host_context(request, service, session)
                 _cookie_matches(request, data)
+                from dewey_service.grant_admissions import bound_grant
+
+                context_euid = row.euid
+                pinned = bound_grant(session, row, "preview_grant").euid
                 if data["status"] != "active":
                     raise HTTPException(401, "Preview handoff has not completed")
             relative = data["bundle_root"] + asset_path
@@ -569,25 +591,42 @@ def attach_report_preview(app, router, service):
                 if data["object_only"]:
                     receipt = service.authorize_share_object(share, target, "", action="report")
                     if asset_path != receipt["key"].rsplit("/", 1)[-1]:
-                        raise HTTPException(403, "Object-only report has no authorized bundle assets")
+                        raise HTTPException(
+                            403, "Object-only report has no authorized bundle assets"
+                        )
                 else:
-                    receipt = service.authorize_share_object(share, target, relative, action="report")
-            return actor, receipt
+                    receipt = service.authorize_share_object(
+                        share, target, relative, action="report"
+                    )
+            if pinned not in receipt["eligible_grants"]:
+                raise HTTPException(403, "Asset is outside the report grant")
+            receipt["eligible_grants"] = [pinned]
+            receipt["grant_euid"] = pinned
+            return actor, receipt, context_euid
 
-        actor, receipt = await run_in_threadpool(authorize_asset)
+        actor, receipt, context_euid = await run_in_threadpool(authorize_asset)
         with principal_context(actor), authenticated_user_email_context(actor.email):
             reservation = await reserve_report_delivery(actor.subject)
             try:
                 # Every conditional request retains live authorization. Only
                 # unchanged body transfer is avoided by the provider's 304.
-                headers = {**_headers(request.app.state.settings), "Cache-Control": "private, no-cache"}
+                headers = {
+                    **_headers(request.app.state.settings),
+                    "Cache-Control": "private, no-cache",
+                }
                 media = mimetypes.guess_type(receipt["key"])[0]
                 if media:
                     headers["Content-Type"] = media
                 return await run_in_threadpool(
-                    object_delivery, request, service, receipt,
-                    inline=True, extra_headers=headers, reservation=reservation,
+                    object_delivery,
+                    request,
+                    service,
+                    receipt,
+                    inline=True,
+                    extra_headers=headers,
+                    reservation=reservation,
                     preview=True,
+                    preview_context=context_euid,
                 )
             except BaseException:
                 reservation()

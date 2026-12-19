@@ -2,17 +2,21 @@
 
 from contextlib import contextmanager
 from importlib.util import find_spec
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from daylily_tapdb.issuance import profile_from_config
 from daylily_tapdb.templates.manager import TemplateManager
 
 from dewey_service.service import DeweyService
 from dewey_service.tapdb_backend import BOOT_TEMPLATE_DEFINITIONS, TapDBBackend
+from scripts.prepare_contract_db import fixture_issuance
 
 
 class ReadOnlyTemplateSession:
-    def __init__(self, *, missing=False, prefix="DGX"):
+    def __init__(self, *, missing=False, prefix="DGX", spec=None):
+        self.spec = spec
         self.reads = []
         self.missing = missing
         self.prefix = prefix
@@ -21,8 +25,14 @@ class ReadOnlyTemplateSession:
         self.reads.append(model.__tablename__)
         return self
 
+    def populate_existing(self):
+        return self
+
     def filter(self, *criteria):
         return self
+
+    def one_or_none(self):
+        return self.first()
 
     def first(self):
         if self.missing:
@@ -31,6 +41,7 @@ class ReadOnlyTemplateSession:
             uid="persisted-template-test",
             euid="persisted-template-test",
             instance_prefix=self.prefix,
+            euid_spec_version=self.spec,
             is_deleted=False,
         )
 
@@ -42,9 +53,19 @@ class ReadOnlyTemplateSession:
         raise AssertionError(f"Startup attempted forbidden session operation: {name}")
 
 
-@pytest.mark.parametrize("missing,prefix", [(False, "DGX"), (True, "DGX"), (False, "TPX")])
-def test_verify_existing_uses_only_template_reads(missing, prefix):
-    session = ReadOnlyTemplateSession(missing=missing, prefix=prefix)
+@pytest.mark.parametrize(
+    "missing,prefix,spec,error",
+    [
+        (False, "DGX", None, None),
+        (True, "DGX", None, "Missing Dewey templates"),
+        (False, "DG", None, "retain its DGX"),
+        (False, "DG", "2.0.0", None),
+        (False, "DGX", "2.0.0", "Meridian 2 role"),
+        (False, "DP", "2.0.0", "Meridian 2 role"),
+    ],
+)
+def test_verify_existing_uses_only_template_reads(missing, prefix, spec, error):
+    session = ReadOnlyTemplateSession(missing=missing, prefix=prefix, spec=spec)
     commits = []
 
     @contextmanager
@@ -54,11 +75,14 @@ def test_verify_existing_uses_only_template_reads(missing, prefix):
 
     backend = object.__new__(TapDBBackend)
     backend.domain_code = "Z"
+    backend.issuance_profile = profile_from_config(
+        fixture_issuance(Path(__file__).resolve().parents[1])
+    )
     backend.templates = TemplateManager()
     backend.session_scope = session_scope
     service = DeweyService(backend)
-    if missing or prefix != "DGX":
-        with pytest.raises(RuntimeError, match="Missing Dewey templates|retain its DGX"):
+    if error:
+        with pytest.raises(RuntimeError, match=error):
             service.verify_existing()
     else:
         service.verify_existing()

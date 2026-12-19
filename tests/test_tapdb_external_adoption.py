@@ -2,8 +2,10 @@
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+from daylily_tapdb.euid import HISTORICAL_SPEC_VERSION
 from daylily_tapdb.external_references import ExternalIdentifierTarget, TapDBObjectTarget
 from daylily_tapdb.services.graph_payloads import build_graph_v2_payload
 
@@ -17,7 +19,7 @@ from dewey_service.tapdb_backend import (
     validate_instance_envelope,
 )
 
-# This report identifier comes from O's already persisted Dewey acceptance fixture.
+# Public historical report fixture from Dewey 12.0.36. No service lookup is performed.
 PERSISTED_DEWEY_REPORT = "M-DGX-NKDM"
 
 
@@ -27,7 +29,10 @@ def external_payload(**changes):
         "external_system": "dewey",
         "external_object_type": "artifact",
         "external_object_id": PERSISTED_DEWEY_REPORT,
-        "reference_target": {"kind": "tapdb_object"},
+        "reference_target": {
+            "kind": "tapdb_object",
+            "target_euid_spec_version": HISTORICAL_SPEC_VERSION,
+        },
         **changes,
     }
 
@@ -36,8 +41,9 @@ def external_payload(**changes):
     "service_id,coordinates,expected_kind",
     [
         ("atlas", ("subjects", "subject-ref", "generic", "1.0"), "patient"),
-        ("bloom", ("equipment", "sequencers", "novaseq-6000", "1.0"), "sequencer"),
-        ("bloom", ("data", "sequencing_run", "illumina", "1.0"), "sequencing_run"),
+        ("bloom", ("equipment", "sequencer", "ilmn", "2.1"), "sequencer"),
+        ("bloom", ("data", "sequencing-run", "ont", "2.1"), "sequencing_run"),
+        ("bloom", ("data", "seq-data-xfer", "owy", "1.0"), "seq_data_xfer"),
         ("ursa", ("analysis", "run-linked", "generic", "1.0"), "analysis"),
         ("ursa", ("analysis", "run", "generic", "1.0"), "analysis"),
         ("ursa", ("analysis", "submission-request", "generic", "1.0"), "analysis_job"),
@@ -50,7 +56,9 @@ def test_native_owner_template_classifies_declared_business_kind(
 ):
     owner = dict(zip(("category", "type", "subtype", "version"), coordinates))
     assert refs.owner_business_kind(service_id, owner) == expected_kind
-    with pytest.raises(refs.DeweyExternalReferenceError, match="No unique reviewed"):
+    with pytest.raises(
+        refs.DeweyExternalReferenceError, match="requires an explicit supported business kind"
+    ):
         refs.owner_business_kind(service_id, {**owner, "version": "unreviewed"})
 
 
@@ -70,6 +78,7 @@ def instance(uid, kind, **changes):
     return SimpleNamespace(
         uid=uid,
         euid=f"fixture-object-{uid}",
+        euid_spec_version=None,
         category=category,
         type=object_type,
         subtype="generic",
@@ -388,3 +397,59 @@ def test_batch_endpoint_resolution_uses_two_queries_and_rejects_duplicate_lineag
     rows.append(rows[0])
     with pytest.raises(ValueError, match="exactly one"):
         refs.resolve_relation_endpoints_many(session, [relation])
+
+
+def test_external_target_needs_an_owner_declaration():
+    with pytest.raises(refs.DeweyExternalReferenceError, match="target_euid_spec_version"):
+        refs.build_external_target(external_payload(reference_target={"kind": "tapdb_object"}))
+    target = refs.build_external_target(external_payload())
+    assert target.target_euid_spec_version == HISTORICAL_SPEC_VERSION
+
+
+def test_operator_selects_published_xrf_templates_and_revision_pack():
+    from pathlib import Path
+
+    from daylily_tapdb.templates.repository import read_repository_pack, template_key
+
+    from dewey_service.cli.db import reference_templates
+    from dewey_service.tapdb_backend import PREFIX_REVISION_TEMPLATE
+
+    assert {(row["subtype"], row["version"]) for row in reference_templates()} == {
+        ("tapdb_object", "2.0"),
+        ("tapdb_object", "3.0"),
+        ("opaque", "1.0"),
+    }
+    release = (
+        Path(__file__).resolve().parents[1]
+        / "config/tapdb_templates/dewey/prefix-revision.repository-pack.json"
+    )
+    _, pack, _ = read_repository_pack(release)
+    assert ["/".join(template_key(row)) + "/" for row in pack["templates"]] == [
+        PREFIX_REVISION_TEMPLATE
+    ]
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [None, {}, {"target": ""}, {"target": 0}, {"target": "00000000-0000-0000-0000-000000000000"}],
+)
+def test_undeclared_or_invalid_registration_owner_scope_fails(declaration):
+    with pytest.raises(refs.DeweyExternalReferenceError, match="owner tenant"):
+        refs.owner_tenant(declaration, "target")
+
+
+@pytest.mark.parametrize("is_global", [True, False])
+def test_native_result_assertion_preserves_owner_scope(is_global):
+    tenant = None if is_global else uuid4()
+    declarations = {PERSISTED_DEWEY_REPORT: None if is_global else str(tenant)}
+    spec = refs.analysis_result_owner_spec(
+        source=SimpleNamespace(created_dt=datetime.now(UTC)),
+        owner_system="dewey",
+        owner_object_type="artifact",
+        owner_object_euid=PERSISTED_DEWEY_REPORT,
+        owner_euid_spec_version=HISTORICAL_SPEC_VERSION,
+        owner_tenant_id=refs.owner_tenant(declarations, PERSISTED_DEWEY_REPORT),
+        relationship_type="registered_report",
+        assertion_provenance="fixture",
+    )
+    assert spec.target.target_tenant_id == tenant

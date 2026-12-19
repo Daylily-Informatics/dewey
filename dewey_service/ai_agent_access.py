@@ -106,11 +106,11 @@ def _load_grants(path: Path) -> list[dict[str, Any]]:
 def validate_ai_agent_request(request: Request, token: str) -> ValidatedAgentAccess:
     if not is_ai_agent_token(token):
         raise AgentTokenError("Not an AI-agent token")
-    if not _truthy_env("LSMC_AI_AGENT_ACCESS_ENABLED"):
+    if not _truthy_env("DAYLILY_AI_AGENT_ACCESS_ENABLED"):
         raise AgentTokenError("AI-agent token access is not enabled", status_code=503)
-    raw_path = str(os.environ.get("LSMC_AI_AGENT_GRANTS_PATH") or "").strip()
+    raw_path = str(os.environ.get("DAYLILY_AI_AGENT_GRANTS_PATH") or "").strip()
     if not raw_path:
-        raise AgentTokenError("LSMC_AI_AGENT_GRANTS_PATH is required", status_code=500)
+        raise AgentTokenError("DAYLILY_AI_AGENT_GRANTS_PATH is required", status_code=500)
 
     endpoint_id = _endpoint_id_for_request(request.method, request.url.path)
     token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()

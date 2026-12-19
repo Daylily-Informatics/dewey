@@ -63,7 +63,8 @@ jobs:
     env:
       DEWEY_DEPLOYMENT_CODE: ci
       DEPLOYMENT_CODE: ci
-      LSMC_DEPLOYMENT_CODE: ci
+      DAYLILY_DEPLOYMENT_CODE: ci
+      COVERAGE_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -90,7 +91,7 @@ jobs:
       - name: Require 80 percent changed sharing lines and branches
         run: >-
           uv run --frozen python scripts/check_changed_coverage.py
-          --baseline 11.0.10 --source dewey_service
+          --baseline "$COVERAGE_BASE" --source dewey_service
           --coverage-json sharing-coverage.json --output sharing-coverage-gate.json
 
       - uses: actions/setup-node@v4
@@ -103,16 +104,14 @@ jobs:
       - name: Exercise shipped sharing UI handlers
         run: >-
           tests/ui/node_modules/.bin/c8 --all
-          --include='dewey_service/static/recipient-account.js'
-          --include='dewey_service/static/sharing.js'
-          --include='dewey_service/static/registry.js'
+          --include='dewey_service/static/**/*.js'
           --reporter=json --reports-dir=sharing-ui-coverage
-          node --test tests/ui/sharing_v12.test.cjs
+          node --test tests/ui/*.test.cjs
 
       - name: Require 80 percent changed browser lines and branches
         run: >-
           uv run --frozen python scripts/check_changed_coverage.py
-          --format istanbul --baseline 11.0.10 --source dewey_service/static
+          --format istanbul --baseline "$COVERAGE_BASE" --source dewey_service/static
           --coverage-json sharing-ui-coverage/coverage-final.json
           --output sharing-ui-coverage-gate.json
 
@@ -136,7 +135,7 @@ jobs:
     env:
       DEWEY_DEPLOYMENT_CODE: ci
       DEPLOYMENT_CODE: ci
-      LSMC_DEPLOYMENT_CODE: ci
+      DAYLILY_DEPLOYMENT_CODE: ci
       DEWEY_TEST_DATABASE_DSN: postgresql://dewey12_runtime@localhost:54389/dewey12_contract
     steps:
       - uses: actions/checkout@v4
@@ -153,7 +152,7 @@ jobs:
           sudo apt-get install --yes postgresql-16
       - name: Create a new explicit local TapDB contract database
         run: >-
-          uv run --frozen python docs/plans/20261026_dewey12_prepare_contract_db.py
+          uv run --frozen python scripts/prepare_contract_db.py
           --root "$RUNNER_TEMP/dewey-sharing-contract" --repo "$GITHUB_WORKSPACE"
           --postgres-bin /usr/lib/postgresql/16/bin
       - name: Exercise native claims, revisions, lineage and preserving conversion

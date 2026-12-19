@@ -108,7 +108,7 @@ def test_create_rejects_removed_url_lifetime_and_empty_selection_without_persist
     before = persisted_state(h)
     with actor(), pytest.raises(ValueError, match="Raw signed URL|selected S3 targets"):
         h.service.create_share(
-            target_kind="mixed_set", expires_at=None, idempotency_key="fixture-invalid", **proposal
+            target_kind="mixed_set", idempotency_key="fixture-invalid", **proposal
         )
     assert persisted_state(h) == before
 
@@ -131,7 +131,6 @@ def test_explicit_pending_grant_preserves_target_scope_and_unrestricted_delegati
                     "target_euids": [target.euid],
                 }
             ],
-            expires_at=None,
             idempotency_key="fixture-explicit-grant",
         )
     assert status == 201 and result["policy_revision"] == 1
@@ -140,7 +139,8 @@ def test_explicit_pending_grant_preserves_target_scope_and_unrestricted_delegati
     assert result["grants"][0]["target_euids"] == [target.euid]
     with actor(READER):
         receipt = h.service.resolve_share_fetch(result["share_euid"])
-    assert receipt["target_euid"] == target.euid and receipt["expires_at"] is None
+    assert receipt["target_euid"] == target.euid
+    assert receipt["expires_at"] == result["expires_at"] and result["expires_at"] is not None
 
 
 @pytest.mark.parametrize("page,page_size", [(0, 25), (True, 25), (1, 0), (1, 101)])
@@ -185,7 +185,7 @@ def test_manager_edit_cannot_reactivate_inactive_authority(inactive):
     else:
         share.json_addl["status"] = "revoked"
     before = persisted_state(h)
-    with actor(), pytest.raises(ValueError, match="cannot be reactivated"):
+    with actor(), pytest.raises(ValueError, match="explicit revive action"):
         h.service.modify_registry_share(share.euid, {"policy_revision": 1, "expires_at": None})
     assert persisted_state(h) == before
 
@@ -319,7 +319,6 @@ def test_selection_preview_applies_share_grant_and_registered_path_boundaries():
         result = h.service.preview_share_selection(
             target.euid,
             {
-                "expires_at": None,
                 "include_patterns": ["public/**", "private/**", "restricted/**"],
                 "grants": [
                     {
@@ -351,9 +350,7 @@ def test_selection_preview_propagates_missing_native_policy_instead_of_hiding_th
     preview_storage(h, target, ["reports/file.txt"])
     before = persisted_state(h)
     with actor(), pytest.raises(HTTPException) as unavailable:
-        h.service.preview_share_selection(
-            target.euid, {"allowed_users": [READER.email], "expires_at": None}
-        )
+        h.service.preview_share_selection(target.euid, {"allowed_users": [READER.email]})
     assert unavailable.value.status_code == 503
     assert "unique policy" in unavailable.value.detail
     assert persisted_state(h) == before
@@ -365,9 +362,7 @@ def test_preview_stops_at_review_limit_and_never_claims_recursive_completeness()
     paths = [f"report-{index:03d}.txt" for index in range(201)]
     calls = preview_storage(h, target, paths, truncated=True)
     with actor():
-        result = h.service.preview_share_selection(
-            target.euid, {"allowed_users": [READER.email], "expires_at": None}
-        )
+        result = h.service.preview_share_selection(target.euid, {"allowed_users": [READER.email]})
     assert len(result["items"]) == 200
     assert result["items"][-1]["name"] == "report-199.txt"
     assert result["incomplete"] is True and result["continuation_token"] is None

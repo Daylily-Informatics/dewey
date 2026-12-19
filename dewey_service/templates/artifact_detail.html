@@ -1,13 +1,14 @@
 <!doctype html>
 {% from "_chrome.html" import environment_chrome, page_footer %}
 {% import "_artifact_links.html" as artifact_links %}
-<html lang="en" data-lsmc-service="dewey" data-theme="dark">
+<html lang="en" data-daylily-service="dewey" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Dewey Artifact Detail</title>
     <link rel="icon" href="{{ static_url('favicon.svg') }}" type="image/svg+xml" />
     <link rel="stylesheet" href="{{ static_url('console.css') }}" />
+    <script defer src="{{ static_url('share-forms.js') }}"></script>
   </head>
   <body>
     {{ environment_chrome(deployment, region, show_environment_chrome|default(true)) }}
@@ -47,7 +48,7 @@
               {% if artifact.storage_kind == "prefix" %}
               Inspect the registered Dewey hierarchy node, review its metadata, and follow its S3 location.
               {% else %}
-              Inspect the stored record, review metadata, and issue a fresh presigned download for
+              Inspect the stored record, review metadata, and create a managed download for
               this artifact.
               {% endif %}
             </p>
@@ -167,10 +168,10 @@
               <div class="panel-header">
                 <div>
                   <h3>Download</h3>
-                          <div class="panel-copy">Create a revokable Dewey share, then download through a short-lived S3 URL.</div>
+                          <div class="panel-copy">Create a revocable download link for your signed-in Dewey account.</div>
                 </div>
               </div>
-              <form method="post" action="/artifacts/euid/{{ artifact.artifact_euid }}/download" onsubmit="return confirm('Download {{ artifact.artifact_euid }}?');">
+              <form method="post" data-share-form="download" data-target="{{ artifact.artifact_euid|e }}" data-email="{{ profile.email|e }}" onsubmit="return confirm('Download {{ artifact.artifact_euid }}?');">
                 <div class="form-grid">
                   <div class="field">
                     <label for="detail_share_duration_days">Days</label>
@@ -285,47 +286,8 @@
               </div>
               {% if artifact.storage_kind != "object" %}
               <div class="empty-state">Prefix nodes use prefix or mixed-set shares from the Shares page.</div>
-              {% elif artifact_shares %}
-              <div class="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Share</th>
-                      <th>Status</th>
-                      <th>Recipient</th>
-                      <th>Created</th>
-                      <th>Expires</th>
-                      <th>Accesses</th>
-                      <th>Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {% for item in artifact_shares %}
-                    <tr>
-                      <td><a class="mono long-value" href="/shares/{{ item.share_euid }}">{{ item.share_euid }}</a></td>
-                      <td>{{ item.status }}</td>
-                      <td>{{ item.allowed_users|join(", ") if item.allowed_users else item.owner_email or "owner only" }}</td>
-                      <td>{{ item.created_at or "n/a" }}</td>
-                      <td>{{ item.expires_at or "n/a" }}</td>
-                      <td>{{ item.access_count or 0 }}{% if item.last_accessed_at %}<div class="compact-note">{{ item.last_accessed_at }}</div>{% endif %}</td>
-                      <td>
-                        <div class="action-cluster">
-                          <a class="button" href="/shares/{{ item.share_euid }}">Open Share</a>
-                          {% if item.status == "active" %}
-                          <form method="post" action="/shares/{{ item.share_euid }}/revoke" onsubmit="return confirm('Revoke {{ item.share_euid }}?');">
-                            <input type="hidden" name="return_to" value="artifact" />
-                            <button class="button" type="submit">Revoke</button>
-                          </form>
-                          {% endif %}
-                        </div>
-                      </td>
-                    </tr>
-                    {% endfor %}
-                  </tbody>
-                </table>
-              </div>
               {% else %}
-              <div class="empty-state">No shares issued yet for this artifact.</div>
+              <div id="file-shares" aria-live="polite" data-file="{{ artifact.artifact_euid|e }}"></div>
               {% endif %}
             </section>
 
@@ -340,7 +302,7 @@
                 <div class="form-grid">
                   <div class="field">
                     <label for="external_reference_euid">External EUID</label>
-                    <input id="external_reference_euid" name="external_reference_euid" type="text" value="{{ external_reference_form.get('external_reference_euid', '') }}" placeholder="Z-RGX-15T" />
+                    <input id="external_reference_euid" name="external_reference_euid" type="text" value="{{ external_reference_form.get('external_reference_euid', '') }}" placeholder="Identifier from the owning service" />
                   </div>
                   <div class="field">
                     <label for="relation_type">Relation Type</label>
@@ -401,6 +363,7 @@
       </main>
       {{ page_footer(git_meta, build_version) }}
     </div>
-    <script src="{{ static_url('lsmc_ui.js') }}"></script>
+    <script src="{{ static_url('dayhoff_typography.js') }}"></script>
+    <script src="{{ static_url('daylily_ui.js') }}"></script>
   </body>
 </html>

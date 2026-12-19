@@ -13,6 +13,7 @@ application:
   environment: development
   api_bearer_token: dewey-dev-token
   session_secret_key: generated-on-init
+  atlas_preview_origin: "" # Explicit Atlas HTTPS origin for PDF page-preview POSTs.
   host: 127.0.0.1
   port: 8914
   verify_ssl: true
@@ -27,6 +28,10 @@ auth:
     callback_url: ""
     logout_url: ""
     ca_bundle: ""
+    share_login_url: ""
+    identity_url: ""
+    identity_mint_url: ""
+    identity_revoke_url: ""
   cognito:
     domain: dewey-auth.example.com
     app_client_id: dewey-client-id
@@ -36,23 +41,22 @@ auth:
     user_pool_id: us-west-2_example
     region: us-west-2
     allowed_email_domains:
-      - lsmc.com
-      - lsmc.bio
-      - lsmc.life
-      - daylilyinformatics.com
-    default_tenant_id: 00000000-0000-0000-0000-000000000000
+      - staff.example.invalid
+      - services.example.invalid
+      - science.example.invalid
+      - operator.example.invalid
     auto_provision_allowed_domains:
-      - lsmc.com
+      - staff.example.invalid
     group_role_map:
       platform-admin: ADMIN
       dewey-admin: ADMIN
       dewey-readwrite: READ_WRITE
       dewey-readonly: READ_ONLY
-      lsmc:global-admin: ADMIN
-      lsmc:internal-user: READ_WRITE
-      lsmc:dewey:admin: ADMIN
-      lsmc:dewey:readwrite: READ_WRITE
-      lsmc:dewey:readonly: READ_ONLY
+      daylily:global-admin: ADMIN
+      daylily:internal-user: READ_WRITE
+      daylily:dewey:admin: ADMIN
+      daylily:dewey:readwrite: READ_WRITE
+      daylily:dewey:readonly: READ_ONLY
 
 # Default-off Labcore owner registration. Routes remain absent unless enabled
 # and at least one tenant-bound principal is supplied.
@@ -67,6 +71,8 @@ database:
   namespace: dewey
   owner_repo_name: dewey
   domain_code: Z
+  # Reserved M requires the approved issuer's profile, supplied separately.
+  issuance_profile_path: ""
   domain_registry_path: /absolute/path/to/domain_code_registry.json
   prefix_ownership_registry_path: /absolute/path/to/prefix_ownership_registry.json
   env: dev
@@ -94,9 +100,19 @@ storage:
     cookie_ttl_seconds: 900
 
 share:
+  # Exact domains eligible for indefinite sharing. Empty means finite shares only.
+  internal_domains: []
   approved_origins: []
   default_signed_ttl_seconds: 900
   max_lifetime_days: 3650
+  trusted_proxy_peer: ""
+  ingress_assertion_header: X-Dewey-Tailnet-Assertion
+  ingress_assertion: ""
+  public_ingress_assertion_header: X-Dewey-Recipient-Assertion
+  public_ingress_assertion: ""
+  application_origin: ""
+  content_host_suffix: ""
+  session_generation: ""
 
 deployment:
   name: ""
@@ -105,3 +121,38 @@ deployment:
 
 network:
   allowed_hosts: []
+  allowed_domain_suffixes: []
+
+# Exact domain for staff-only operations. Registry visibility uses its own list.
+registry:
+  staff_domain: ""
+  internal_domains: []
+
+# Only configured integrations use these destinations.
+qeo_source_share_domains: []
+owy_replay_host: ""
+owy_replay_directory: ""
+
+# Shared Login. Set auth.mode to external_broker and supply the service_id,
+# login_url, handoff_exchange_url, service_token, callback_url and logout_url
+# in auth.external_broker via managed configuration. Supply a deployment-owned
+# application.session_secret_key. Never commit service tokens or signing keys.
+# Register the HTTPS application origin with path /auth/daylily/callback.
+#
+# Configure each approved client separately with its existing Login tenant.
+# Keep the maps empty until exact values are approved. A fingerprint is the
+# lowercase SHA256 of that client's credential. Do not share credentials.
+registry_service_principals: {}
+#   <owy-credential-fingerprint>:
+#     subject: <owy-producer-subject>
+#     roles: [READ_WRITE]
+#     tenant_id: <login-tenant-uuid>
+#   <ursa-credential-fingerprint>:
+#     subject: <ursa-reader-subject>
+#     roles: [READ_ONLY]
+#     tenant_id: <login-tenant-uuid>
+local_storage_namespaces: {}
+#   <approved-namespace>:
+#     host: <exact-storage-host>
+#     root: /mnt/seqdata/<approved-instrument-directory>
+#     producer_subjects: [<owy-producer-subject>]

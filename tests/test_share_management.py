@@ -37,7 +37,6 @@ def test_removed_bearer_delivery_modes_fail_explicitly(monkeypatch, mode):
                 target_euid=target.euid,
                 allowed_users=[READER.email],
                 delivery_modes=[mode],
-                expires_at=None,
                 idempotency_key="removed-mode",
             )
         with pytest.raises(HTTPException) as gone:
@@ -60,19 +59,22 @@ def test_object_package_is_authenticated_stable_fetch_and_contains_no_storage_cr
             target_kind="artifact_object",
             target_euid=target.euid,
             allowed_users=[READER.email],
-            expires_at=None,
             idempotency_key="gateway-object",
         )
     assert code == 201
     with actor(READER):
         package = h.service.create_share_access_package(share["share_euid"])
         receipt = h.service.resolve_share_fetch(share["share_euid"])
+    pins = "policy_revision=1&activation_generation=0"
     assert package == {
         "share_euid": share["share_euid"],
         "delivery_mode": "gateway",
-        "browser_path": "/fetch/" + share["share_euid"],
-        "manifest_path": "/fetch/" + share["share_euid"] + "?format=manifest",
-        "archive_path": "/fetch/" + share["share_euid"] + "?format=tar",
+        "policy_revision": 1,
+        "activation_generation": 0,
+        "browser_path": "/fetch/" + share["share_euid"] + "?" + pins,
+        "manifest_path": "/fetch/" + share["share_euid"] + "?format=manifest&" + pins,
+        "archive_path": "/fetch/" + share["share_euid"] + "?format=tar&" + pins,
+        "authority": "Current verified identity and current recipient grants are required on every request; these paths are not bearer credentials",
     }
     assert receipt["target_euid"] == target.euid
     assert h.service._request_payer_for_bucket(target.json_addl["bucket"]) == "requester"
@@ -105,7 +107,6 @@ def test_www_share_retains_bundle_contract_without_cloudfront_cookies_or_listing
             content_mode="www",
             report_entrypoint="reports/multiqc.html",
             report_bundle_root="reports/",
-            expires_at=None,
             idempotency_key="gateway-www",
         )
     assert share["content_mode"] == "www" and share["report_bundle_root"] == "reports/"
@@ -137,7 +138,6 @@ def test_tracked_root_retains_exact_prefix_and_rejects_outside_subset(monkeypatc
             "allowed_domains": [],
             "allowed_groups": [],
             "delivery_modes": ["gateway"],
-            "expires_at": None,
             "ttl_seconds": None,
         }
         _, share = h.service.create_share_root_subset(
@@ -146,7 +146,7 @@ def test_tracked_root_retains_exact_prefix_and_rejects_outside_subset(monkeypatc
             idempotency_key="fixture-subset",
             **args,
         )
-        assert share["target_kind"] == "mixed_set" and share["expires_at"] is None
+        assert share["target_kind"] == "mixed_set" and share["expires_at"] is not None
         with pytest.raises(ValueError, match="outside the registered share root"):
             h.service.create_share_root_subset(
                 root["share_root_euid"],
@@ -174,3 +174,25 @@ def test_management_descriptor_uses_current_native_grants_and_redacts_recipient_
         assert not {"grants", "targets", "members", "owner_email", "aliases"}.intersection(
             recipient
         )
+
+
+def test_indefinite_sharing_requires_verified_internal_audience(monkeypatch):
+    h = service_fixture(monkeypatch)
+    target = h.artifact()
+    with actor():
+        with pytest.raises(ValueError, match="No expiry requires"):
+            h.service.create_share(
+                target_kind="artifact_object",
+                target_euid=target.euid,
+                allowed_users=[READER.email],
+                expires_at=None,
+                idempotency_key="external-no-expiry",
+            )
+        status, share = h.service.create_share(
+            target_kind="artifact_object",
+            target_euid=target.euid,
+            allowed_users=["sharing-fixture-reader@services.example.invalid"],
+            expires_at=None,
+            idempotency_key="internal-no-expiry",
+        )
+    assert status == 201 and share["expires_at"] is None

@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from uuid import UUID
 
+from daylily_tapdb import generic_instance
+from daylily_tapdb.euid import binding_spec_version
+
+from dewey_service.analysis_snapshot import SCHEMA, bind_snapshot, registration_replay
 from dewey_service.artifact_ui import resolve_artifact_type
 from dewey_service.integrations.tapdb_external_references import (
-    attach_analysis_result_owner_reference,
+    analysis_result_owner_spec,
+    attach_analysis_result_owner_references,
+    owner_tenant,
+    owner_version,
 )
 from dewey_service.sequencer_run_contracts import (
     AnalysisResultArtifact,
@@ -24,7 +33,7 @@ from dewey_service.sequencer_run_contracts import (
     parse_pipeline_order_tsv,
 )
 from dewey_service.services.base import DeweyConflictError, DeweyNotFoundError
-from dewey_service.storage import StorageObject
+from dewey_service.storage import StorageObject, storage_authorization_context
 from dewey_service.tapdb_backend import (
     ARTIFACT_SET_TEMPLATE,
     ARTIFACT_TEMPLATE,
@@ -34,8 +43,8 @@ from dewey_service.tapdb_backend import (
     utc_now_iso,
 )
 
-RUN_REGISTRATION_EVENT_TYPE = "lsmc.dewey.sequencer-run.registered.v1"
-ANALYSIS_RESULTS_EVENT_TYPE = "lsmc.dewey.analysis-results.registered.v1"
+RUN_REGISTRATION_EVENT_TYPE = "daylily.dewey.sequencer-run.registered.v1"
+ANALYSIS_RESULTS_EVENT_TYPE = "daylily.dewey.analysis-results.registered.v1"
 SEQUENCER_RUN_ARTIFACT_SET_TYPE = "sequencer_run"
 ANALYSIS_RESULTS_ARTIFACT_SET_TYPE = "analysis_results"
 
@@ -137,10 +146,15 @@ class SequencerRunRegistrationServiceMixin:
             if not isinstance(row, dict):
                 raise ValueError("artifact_manifest_rows entries must be objects")
             path = cls._exact_native_text(row.get("relative_path"), "manifest relative_path")
+            storage_kind = row.get("storage_kind", "object")
+            if storage_kind not in {"object", "prefix"}:
+                raise ValueError("manifest storage_kind must be object or prefix")
+            member_path = path[:-1] if storage_kind == "prefix" and path.endswith("/") else path
             if (
                 path.startswith("/")
                 or "\\" in path
-                or any(part in {"", ".", ".."} for part in path.split("/"))
+                or (storage_kind == "prefix" and not path.endswith("/"))
+                or any(part in {"", ".", ".."} for part in member_path.split("/"))
             ):
                 raise ValueError("manifest relative_path must be a safe exact member path")
             if path in rows_by_path:
@@ -213,6 +227,10 @@ class SequencerRunRegistrationServiceMixin:
 
         for path, artifact in artifacts_by_path.items():
             row = rows_by_path[path]
+            if artifact.storage_kind != row.get("storage_kind", "object"):
+                raise ValueError(
+                    f"request artifact storage_kind disagrees with its manifest row: {path}"
+                )
             artifact_payload = artifact.model_dump(mode="json")
             expected = {
                 "logical_name": path,
@@ -272,22 +290,27 @@ class SequencerRunRegistrationServiceMixin:
             for path in importable_paths
             for index in range(1, len(path.split("/")))
         }
-        if importable_paths.intersection(directory_paths):
+        file_paths = {
+            path
+            for path, artifact in artifacts_by_path.items()
+            if artifact.storage_kind == "object"
+        }
+        if file_paths.intersection(directory_paths):
             raise ValueError("a declared file cannot also be an artifact hierarchy directory")
         return normalized_edges
 
     @staticmethod
-    def _attach_native_owner_reference(
-        session,
+    def _native_owner_assertion(
         *,
         artifact_instance,
         path: str,
         owner_system: str,
         entity_type: str,
         entity_euid: str,
+        owner_bindings: dict[str, tuple[str, UUID | None]],
         relationship: str,
         source: str,
-    ) -> None:
+    ):
         provenance = json.dumps(
             {
                 "contract": "analysis_results.v1",
@@ -297,12 +320,14 @@ class SequencerRunRegistrationServiceMixin:
             sort_keys=True,
             separators=(",", ":"),
         )
-        attach_analysis_result_owner_reference(
-            session,
+        version, tenant = owner_bindings[entity_euid]
+        return artifact_instance, analysis_result_owner_spec(
             source=artifact_instance,
             owner_system=owner_system,
             owner_object_type=entity_type,
             owner_object_euid=entity_euid,
+            owner_euid_spec_version=version,
+            owner_tenant_id=tenant,
             relationship_type=relationship,
             assertion_provenance=provenance,
         )
@@ -440,6 +465,17 @@ class SequencerRunRegistrationServiceMixin:
             return any(SequencerRunRegistrationServiceMixin._event_has_phi(item) for item in value)
         return False
 
+    @staticmethod
+    def _registration_owners(receipt, event, artifact_set, members) -> dict[str, dict]:
+        """Use each native owner's scope, including explicit null for a global object."""
+        objects = {**members, artifact_set["artifact_set_euid"]: artifact_set}
+        versions = {euid: item["euid_spec_version"] for euid, item in objects.items()}
+        tenants = {euid: item["tenant_id"] for euid, item in objects.items()}
+        for row in (receipt, event):
+            versions[row.euid] = binding_spec_version(row.euid_spec_version)
+            tenants[row.euid] = str(row.tenant_id) if row.tenant_id is not None else None
+        return {"euid_spec_versions": versions, "euid_tenant_ids": tenants}
+
     def _create_outbox_event(
         self,
         session,
@@ -448,7 +484,7 @@ class SequencerRunRegistrationServiceMixin:
         payload: dict[str, Any],
         correlation_id: str,
         causation_id: str | None = None,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[generic_instance, dict[str, Any]]:
         if self._event_has_phi(payload):
             raise ValueError("outbox event payload contains disallowed PHI-like keys")
         occurred_at = utc_now_iso()
@@ -470,14 +506,14 @@ class SequencerRunRegistrationServiceMixin:
                 "created_at": occurred_at,
             },
         )
-        return event.euid, envelope
+        return event, envelope
 
     def _create_receipt(
         self,
         session,
         *,
         receipt: RegistrationReceipt,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[generic_instance, dict[str, Any]]:
         payload = receipt.model_dump(mode="json", exclude_none=True)
         instance = self.backend.create_instance(
             session,
@@ -488,7 +524,7 @@ class SequencerRunRegistrationServiceMixin:
                 "receipt_sha256": canonical_sha256(payload),
             },
         )
-        return instance.euid, payload
+        return instance, payload
 
     def _assert_no_conflicting_artifact(
         self,
@@ -496,19 +532,41 @@ class SequencerRunRegistrationServiceMixin:
         *,
         payload: dict[str, Any],
     ) -> dict[str, Any] | None:
-        existing = self.backend.find_by_json_field(
-            session,
-            template_code=ARTIFACT_TEMPLATE,
-            field="storage_uri",
-            value=str(payload.get("storage_uri") or ""),
+        visible = self.backend._template_query(session, template_code=ARTIFACT_TEMPLATE)
+        if visible is None:
+            raise RuntimeError(f"Missing template: {ARTIFACT_TEMPLATE}")
+        matches = (
+            visible.filter(
+                generic_instance.json_addl["storage_uri"].astext == payload["storage_uri"],
+                generic_instance.json_addl["storage_kind"].astext == payload["storage_kind"],
+                generic_instance.json_addl["version_id"].astext == payload.get("version_id"),
+            )
+            .limit(2)
+            .all()
         )
-        if existing is None:
+        if not matches:
             return None
+        if len(matches) > 1:
+            raise DeweyConflictError("Multiple registered identities share this storage coordinate")
+        self._assert_artifact_matches(matches[0], payload)
+        return self._artifact_response(matches[0])
+
+    @staticmethod
+    def _assert_artifact_matches(existing, payload):
         existing_payload = normalize_instance_payload(existing)
         existing_role = str(existing_payload.get("metadata", {}).get("artifact_role") or "")
         incoming_role = str(payload.get("metadata", {}).get("artifact_role") or "")
         existing_sha = str((existing_payload.get("checksums") or {}).get("sha256") or "")
         incoming_sha = str((payload.get("checksums") or {}).get("sha256") or "")
+        # An original declaration without a digest still identifies its file after a
+        # later native collection measured it. A supplied digest must always match.
+        from dewey_service.registered_multiqc_digest import SOURCE
+
+        if (
+            not incoming_sha
+            and existing_payload.get("metadata", {}).get("sha256_evidence") == SOURCE
+        ):
+            incoming_sha = existing_sha
         comparable = {
             "storage_uri": str(payload.get("storage_uri") or ""),
             "version_id": payload.get("version_id"),
@@ -529,7 +587,80 @@ class SequencerRunRegistrationServiceMixin:
             raise DeweyConflictError(
                 f"artifact already exists with conflicting immutable metadata: {payload.get('storage_uri')}"
             )
-        return self._artifact_response(existing)
+
+    def _register_analysis_files(self, session, payloads):
+        """Resolve the declared file coordinates within the registration's owning transaction."""
+        from dewey_service.services.share_rebind import lock_storage_coordinates
+
+        if not payloads:
+            return
+        lock_storage_coordinates(
+            session, [(item["storage_uri"], item["version_id"]) for item in payloads]
+        )
+        self.backend.lock_external_keys(
+            session,
+            operation="artifact.identity",
+            keys=[item["artifact_identity_key"] for item in payloads],
+        )
+        for batch in batched(payloads, 200):
+            yield from self._register_analysis_file_batch(session, batch)
+
+    def _register_analysis_file_batch(self, session, payloads):
+        visible = self.backend._template_query(
+            session, template_code=ARTIFACT_TEMPLATE, batch_ancestors=True
+        )
+        if visible is None:
+            raise RuntimeError(f"Missing template: {ARTIFACT_TEMPLATE}")
+
+        def coordinate(data):
+            return data["storage_uri"], data.get("version_id")
+
+        requested = {coordinate(item) for item in payloads}
+        by_coordinate = {}
+        for row in visible.filter(
+            generic_instance.json_addl["storage_uri"].astext.in_(
+                [item["storage_uri"] for item in payloads]
+            )
+        ):
+            data = normalize_instance_payload(row)
+            if data.get("storage_kind") == "object" and coordinate(data) in requested:
+                location = coordinate(data)
+                if location in by_coordinate and by_coordinate[location].euid != row.euid:
+                    raise DeweyConflictError(
+                        "Multiple registered identities share this storage coordinate"
+                    )
+                by_coordinate[location] = row
+        missing = [item for item in payloads if coordinate(item) not in by_coordinate]
+        by_identity = {}
+        if missing:
+            self.require_storage_metadata_many(
+                session, [(item["bucket"], item["key"]) for item in missing]
+            )
+            identities = self._registry_query(
+                session, scopes=("artifact",), authorize=False
+            ).filter(
+                generic_instance.json_addl["artifact_identity_key"].astext.in_(
+                    [item["artifact_identity_key"] for item in missing]
+                )
+            )
+            for row in identities:
+                by_identity.setdefault(
+                    normalize_instance_payload(row)["artifact_identity_key"], row
+                )
+        for payload in payloads:
+            location = coordinate(payload)
+            if location in by_coordinate:
+                row = by_coordinate[location]
+                self._assert_artifact_matches(row, payload)
+                yield payload["metadata"]["relative_path"], row, True
+            else:
+                payload = self._prepare_multiqc_payload(
+                    session, self._normalized_artifact_payload(payload)
+                )
+                identity = payload["artifact_identity_key"]
+                _, row = self._persist_artifact(session, payload, by_identity.get(identity))
+                by_coordinate[location] = by_identity[identity] = row
+                yield payload["metadata"]["relative_path"], row, False
 
     def _create_artifact_set_with_members(
         self,
@@ -540,7 +671,7 @@ class SequencerRunRegistrationServiceMixin:
         description: str | None,
         metadata: dict[str, Any],
         members: list[dict[str, Any]],
-    ) -> dict[str, Any]:
+    ) -> tuple[generic_instance, dict[str, Any]]:
         artifact_set = self.backend.create_instance(
             session,
             template_code=ARTIFACT_SET_TEMPLATE,
@@ -553,21 +684,10 @@ class SequencerRunRegistrationServiceMixin:
                 "created_at": utc_now_iso(),
             },
         )
-        for member in members:
-            artifact = self.backend.find_by_euid(
-                session,
-                template_code=ARTIFACT_TEMPLATE,
-                euid=str(member.get("artifact_euid") or ""),
-            )
-            if artifact is None:
-                raise DeweyNotFoundError(f"Artifact not found: {member.get('artifact_euid')}")
-            self.backend.create_lineage(
-                session,
-                parent=artifact_set,
-                child=artifact,
-                relationship_type="artifact_set_member",
-            )
-        return self._artifact_set_response(session, artifact_set)
+        self.backend.populate_new_artifact_set(
+            session, artifact_set, [str(member.get("artifact_euid") or "") for member in members]
+        )
+        return artifact_set, self._artifact_set_response(session, artifact_set)
 
     def _manifest_rows(self, artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
         rows = []
@@ -807,7 +927,7 @@ class SequencerRunRegistrationServiceMixin:
                 )
 
             manifest_rows = self._manifest_rows(list(artifact_members.values()))
-            artifact_set = self._create_artifact_set_with_members(
+            _run_set, artifact_set = self._create_artifact_set_with_members(
                 session,
                 artifact_set_type=SEQUENCER_RUN_ARTIFACT_SET_TYPE,
                 label=f"sequencer-run:{run_label}",
@@ -836,7 +956,7 @@ class SequencerRunRegistrationServiceMixin:
                 "trigger_policy": request_body.trigger_policy,
                 "pipeline_codes": [item["pipeline_code"] for item in pipeline_plan],
             }
-            outbox_euid, outbox = self._create_outbox_event(
+            outbox_row, outbox = self._create_outbox_event(
                 session,
                 event_type=RUN_REGISTRATION_EVENT_TYPE,
                 payload=event_payload,
@@ -862,11 +982,14 @@ class SequencerRunRegistrationServiceMixin:
                 if request_body.trigger_policy == "register_only"
                 else "registered_trigger_pending",
                 local_only=request_body.trigger_policy == "register_only",
-                outbox_event_euid=outbox_euid,
+                outbox_event_euid=outbox_row.euid,
             )
-            receipt_euid, receipt_payload = self._create_receipt(session, receipt=receipt)
+            receipt_row, receipt_payload = self._create_receipt(session, receipt=receipt)
             response = {
-                "receipt_euid": receipt_euid,
+                "receipt_euid": receipt_row.euid,
+                **self._registration_owners(
+                    receipt_row, outbox_row, artifact_set, artifact_members
+                ),
                 "receipt": receipt_payload,
                 "artifact_set": artifact_set,
                 "manifest": manifest_rows,
@@ -883,6 +1006,67 @@ class SequencerRunRegistrationServiceMixin:
                 response=response,
             )
             return 201, response
+
+    def _preflight_result_artifacts(self, artifacts):
+        storage = self._require_storage()
+        preflight = []
+        for offset in range(0, len(artifacts), 100):
+            entries = [
+                (
+                    artifact,
+                    *self._parse_s3_uri_strict(artifact.storage_uri, field_name="storage_uri"),
+                )
+                for artifact in artifacts[offset : offset + 100]
+            ]
+            locations = {
+                (bucket, key)
+                for artifact, bucket, key, _uri in entries
+                if artifact.storage_kind == "object"
+            }
+            if locations:
+                with self.backend.session_scope(commit=False) as session:
+                    self.require_storage_metadata_many(session, locations)
+
+            def authorize(bucket, key, action):
+                if action != "metadata" or (bucket, key) not in locations:
+                    raise PermissionError(
+                        "Storage access is outside the declared result metadata request"
+                    )
+
+            with storage_authorization_context(authorize):
+                for artifact, item_bucket, item_key, normalized_uri in entries:
+                    if artifact.storage_kind == "prefix":
+                        # The manifest declares a directory, not an S3 marker object.
+                        # Register that exact prefix without HEAD or listing its contents.
+                        preflight.append((artifact, None, normalized_uri, artifact.relative_path))
+                        continue
+                    obj = storage.head_object(
+                        bucket=item_bucket, key=item_key, version_id=artifact.version_id
+                    )
+                    if artifact.size_bytes is not None and (
+                        obj.size is None or int(obj.size) != artifact.size_bytes
+                    ):
+                        raise ValueError(f"size mismatch for {artifact.logical_name}")
+                    if obj.bucket != item_bucket or obj.key != item_key:
+                        raise ValueError(
+                            f"storage returned a different object identity for {artifact.logical_name}"
+                        )
+                    if artifact.version_id is not None and obj.version_id != artifact.version_id:
+                        raise ValueError(
+                            f"storage returned a different object version for {artifact.logical_name}"
+                        )
+                    if obj.version_id is not None:
+                        self._exact_native_text(obj.version_id, "observed S3 version_id")
+                    if isinstance(obj.size, bool) or not isinstance(obj.size, int) or obj.size < 0:
+                        raise ValueError(
+                            f"storage omitted an exact nonnegative object size for {artifact.logical_name}"
+                        )
+                    observed_sha = str(getattr(obj, "sha256", "") or "").strip().lower()
+                    if artifact.sha256 and observed_sha and observed_sha != artifact.sha256:
+                        raise ValueError(f"checksum mismatch for {artifact.logical_name}")
+                    relative_path = artifact.relative_path
+                    preflight.append((artifact, obj, normalized_uri, relative_path))
+        return preflight
 
     def register_analysis_results(
         self,
@@ -911,7 +1095,43 @@ class SequencerRunRegistrationServiceMixin:
             )
             if replay is not None:
                 return replay.status_code, replay.response
+            original = registration_replay(self, session, clean_idempotency_key, fingerprint)
+            if original is not None:
+                return 201, original
+        owned = {
+            "schema_version",
+            "analysis_euid",
+            "run_artifact_set_euid",
+            "run_euid",
+            "sidecar_artifact_euid",
+            "command_id",
+            "result_status",
+            "result_root_uri",
+            "sample_identifiers",
+            "manifest_sha256",
+            "artifact_set_euid",
+            "receipt_euid",
+            "outbox_event_euid",
+            "execution_relationship",
+            "manifest",
+            "original_files",
+        }
+        overlap = owned.intersection(request_body.metadata)
+        if overlap:
+            raise DeweyConflictError(
+                "Metadata cannot supply native registration fields: " + ", ".join(sorted(overlap))
+            )
         native_associations = self._native_artifact_associations(request_body)
+        owner_bindings = {
+            euid: (
+                owner_version(request_body.metadata.get("euid_spec_versions"), euid),
+                owner_tenant(request_body.metadata.get("euid_tenant_ids"), euid),
+            )
+            for euid in {
+                request_body.analysis_euid,
+                *(edge.entity_euid for edge in native_associations),
+            }
+        }
         bucket, root_prefix, normalized_root_uri = self._normalize_s3_prefix_uri(
             request_body.result_root_uri
         )
@@ -920,38 +1140,7 @@ class SequencerRunRegistrationServiceMixin:
                 raise ValueError(
                     "native artifact must name its exact member path under the result root"
                 )
-        storage = self._require_storage()
-        preflight: list[tuple[Any, StorageObject, str, str]] = []
-        for artifact in request_body.artifacts:
-            item_bucket, item_key, normalized_uri = self._parse_s3_uri_strict(
-                artifact.storage_uri, field_name="storage_uri"
-            )
-            obj = storage.head_object(
-                bucket=item_bucket, key=item_key, version_id=artifact.version_id
-            )
-            if artifact.size_bytes is not None and (
-                obj.size is None or int(obj.size) != artifact.size_bytes
-            ):
-                raise ValueError(f"size mismatch for {artifact.logical_name}")
-            if obj.bucket != item_bucket or obj.key != item_key:
-                raise ValueError(
-                    f"storage returned a different object identity for {artifact.logical_name}"
-                )
-            if artifact.version_id is not None and obj.version_id != artifact.version_id:
-                raise ValueError(
-                    f"storage returned a different object version for {artifact.logical_name}"
-                )
-            if obj.version_id is not None:
-                self._exact_native_text(obj.version_id, "observed S3 version_id")
-            if isinstance(obj.size, bool) or not isinstance(obj.size, int) or obj.size < 0:
-                raise ValueError(
-                    f"storage omitted an exact nonnegative object size for {artifact.logical_name}"
-                )
-            observed_sha = str(getattr(obj, "sha256", "") or "").strip().lower()
-            if artifact.sha256 and observed_sha and observed_sha != artifact.sha256:
-                raise ValueError(f"checksum mismatch for {artifact.logical_name}")
-            relative_path = artifact.relative_path
-            preflight.append((artifact, obj, normalized_uri, relative_path))
+        preflight = self._preflight_result_artifacts(request_body.artifacts)
 
         with self.backend.session_scope(commit=True) as session:
             self.backend.lock_external_key(
@@ -966,6 +1155,9 @@ class SequencerRunRegistrationServiceMixin:
             )
             if replay is not None:
                 return replay.status_code, replay.response
+            original = registration_replay(self, session, clean_idempotency_key, fingerprint)
+            if original is not None:
+                return 201, original
 
             root_payload = self._artifact_payload(
                 artifact_type="folder",
@@ -978,15 +1170,12 @@ class SequencerRunRegistrationServiceMixin:
                 content_type=None,
                 original_filename=self._run_label(root_prefix),
                 producer_system="ursa",
-                producer_object_euid=request_body.analysis_euid,
+                producer_object_euid=None,
                 storage_class=None,
                 availability_status="available",
                 metadata={
                     "artifact_role": "analysis_result_root",
                     "relative_path": "",
-                    "analysis_euid": request_body.analysis_euid,
-                    "command_id": request_body.command_id,
-                    "result_status": request_body.result_status,
                     "registration_contract": "analysis_results.v1",
                 },
                 source_uri=normalized_root_uri,
@@ -999,6 +1188,9 @@ class SequencerRunRegistrationServiceMixin:
             registered: list[dict[str, Any]] = []
             skipped: list[dict[str, Any]] = []
             artifact_members: dict[str, dict[str, Any]] = {}
+            from dewey_service.services.share_rebind import lock_storage_coordinates
+
+            lock_storage_coordinates(session, [(normalized_root_uri, None)])
             existing_root = self._assert_no_conflicting_artifact(session, payload=root_payload)
             if existing_root is not None:
                 root_artifact = existing_root
@@ -1019,10 +1211,18 @@ class SequencerRunRegistrationServiceMixin:
             )
             if root_instance is None:
                 raise DeweyNotFoundError("Analysis result root disappeared during registration")
+            # Prefixes are catalog locations. Every registration creates its own
+            # result set and binds that set to exactly one Ursa execution.
             artifact_instances_by_path: dict[str, Any] = {}
-            # Prefix records preserve the exact declared path hierarchy, while the
-            # public receipt and artifact set remain root plus requested files only.
+            owner_assertions = []
+            # Prefix records preserve hierarchy; explicitly declared prefixes also
+            # belong to the receipt, artifact set and declared biological lineage.
             directory_artifacts = {"": root_artifact}
+            declared_directories = {
+                relative[:-1]: artifact
+                for artifact, _obj, _uri, relative in preflight
+                if artifact.storage_kind == "prefix"
+            }
             directory_paths = sorted(
                 {
                     "/".join(relative.split("/")[:index])
@@ -1033,6 +1233,16 @@ class SequencerRunRegistrationServiceMixin:
             )
             for relative in directory_paths:
                 prefix_key = root_prefix + relative + "/"
+                declared = declared_directories.get(relative)
+                directory_metadata = {
+                    "artifact_role": declared.artifact_role
+                    if declared
+                    else "analysis_result_directory",
+                    "relative_path": relative + "/",
+                    "registration_contract": "analysis_results.v1",
+                }
+                if declared is not None:
+                    directory_metadata["logical_name"] = declared.logical_name
                 directory_payload = self._artifact_payload(
                     artifact_type="folder",
                     storage_backend="s3",
@@ -1044,15 +1254,10 @@ class SequencerRunRegistrationServiceMixin:
                     content_type=None,
                     original_filename=relative.rsplit("/", 1)[-1],
                     producer_system="ursa",
-                    producer_object_euid=request_body.analysis_euid,
+                    producer_object_euid=None,
                     storage_class=None,
                     availability_status="available",
-                    metadata={
-                        "artifact_role": "analysis_result_directory",
-                        "relative_path": relative + "/",
-                        "analysis_euid": request_body.analysis_euid,
-                        "registration_contract": "analysis_results.v1",
-                    },
+                    metadata=directory_metadata,
                     source_uri=f"s3://{bucket}/{prefix_key}",
                     import_mode="register",
                     storage_status="registered",
@@ -1063,6 +1268,7 @@ class SequencerRunRegistrationServiceMixin:
                 directory_artifact = self._assert_no_conflicting_artifact(
                     session, payload=directory_payload
                 )
+                directory_existed = directory_artifact is not None
                 if directory_artifact is None:
                     _status, directory_artifact = self._upsert_artifact_record(
                         session,
@@ -1086,18 +1292,15 @@ class SequencerRunRegistrationServiceMixin:
                     raise DeweyNotFoundError(
                         "Analysis result directory disappeared during registration"
                     )
-                self._attach_native_owner_reference(
-                    session,
-                    artifact_instance=directory_instance,
-                    path=relative + "/",
-                    owner_system="ursa",
-                    entity_type="analysis_execution",
-                    entity_euid=request_body.analysis_euid,
-                    relationship="produced_by_analysis_execution",
-                    source="native_analysis_results_request",
-                )
+                if declared is not None:
+                    (skipped if directory_existed else registered).append(directory_artifact)
+                    artifact_members[directory_artifact["artifact_euid"]] = directory_artifact
+                    artifact_instances_by_path[relative + "/"] = directory_instance
 
+            file_payloads = []
             for artifact, obj, _normalized_uri, relative_path in preflight:
+                if artifact.storage_kind == "prefix":
+                    continue
                 checksums = {"sha256": artifact.sha256} if artifact.sha256 else {}
                 storage_status = (
                     "verified"
@@ -1148,50 +1351,34 @@ class SequencerRunRegistrationServiceMixin:
                     node_kind="file",
                     is_terminal=True,
                 )
-                existing = self._assert_no_conflicting_artifact(session, payload=payload)
-                if existing is not None:
-                    result_artifact = existing
-                    skipped.append(existing)
-                else:
-                    _status, result_artifact = self._upsert_artifact_record(
-                        session,
-                        payload=payload,
-                        created_at=utc_now_iso(),
-                        refresh_existing=False,
-                    )
-                    registered.append(result_artifact)
-                artifact_members[result_artifact["artifact_euid"]] = result_artifact
-                result_instance = self.backend.find_by_euid(
-                    session,
-                    template_code=ARTIFACT_TEMPLATE,
-                    euid=result_artifact["artifact_euid"],
-                )
-                if result_instance is None:
-                    raise DeweyNotFoundError(
-                        f"Analysis result artifact disappeared during registration: {relative_path}"
-                    )
-                artifact_instances_by_path[relative_path] = result_instance
-                self._create_artifact_lineage(
-                    session,
-                    parent_euid=directory_artifacts[relative_path.rpartition("/")[0]][
-                        "artifact_euid"
-                    ],
-                    child_euid=result_artifact["artifact_euid"],
-                )
+                file_payloads.append(payload)
 
-            for path, artifact_instance in [
-                ("", root_instance),
-                *sorted(artifact_instances_by_path.items()),
-            ]:
-                self._attach_native_owner_reference(
-                    session,
-                    artifact_instance=artifact_instance,
-                    path=path,
-                    owner_system="ursa",
-                    entity_type="analysis_execution",
-                    entity_euid=request_body.analysis_euid,
-                    relationship="produced_by_analysis_execution",
-                    source="native_analysis_results_request",
+            file_hierarchy = []
+            for relative_path, result_instance, existed in self._register_analysis_files(
+                session, file_payloads
+            ):
+                result_artifact = self._artifact_response(result_instance)
+                (skipped if existed else registered).append(result_artifact)
+                artifact_members[result_instance.euid] = result_artifact
+                artifact_instances_by_path[relative_path] = result_instance
+                parent = directory_artifacts[relative_path.rpartition("/")[0]]
+                file_hierarchy.append((parent["artifact_euid"], result_instance.euid))
+            self.backend.add_artifact_hierarchy(session, file_hierarchy)
+
+            for path, artifact_instance in sorted(artifact_instances_by_path.items()):
+                if path.endswith("/"):
+                    continue
+                owner_assertions.append(
+                    self._native_owner_assertion(
+                        owner_bindings=owner_bindings,
+                        artifact_instance=artifact_instance,
+                        path=path,
+                        owner_system="ursa",
+                        entity_type="analysis_execution",
+                        entity_euid=request_body.analysis_euid,
+                        relationship="produced_by_analysis_execution",
+                        source="native_analysis_results_request",
+                    )
                 )
             for association in native_associations:
                 artifact_instance = artifact_instances_by_path.get(association.path)
@@ -1199,15 +1386,17 @@ class SequencerRunRegistrationServiceMixin:
                     raise DeweyConflictError(
                         f"Importable lineage artifact was not registered: {association.path}"
                     )
-                self._attach_native_owner_reference(
-                    session,
-                    artifact_instance=artifact_instance,
-                    path=association.path,
-                    owner_system=association.owner_system,
-                    entity_type=association.entity_type,
-                    entity_euid=association.entity_euid,
-                    relationship=association.relationship,
-                    source=association.source,
+                owner_assertions.append(
+                    self._native_owner_assertion(
+                        owner_bindings=owner_bindings,
+                        artifact_instance=artifact_instance,
+                        path=association.path,
+                        owner_system=association.owner_system,
+                        entity_type=association.entity_type,
+                        entity_euid=association.entity_euid,
+                        relationship=association.relationship,
+                        source=association.source,
+                    )
                 )
 
             manifest_rows = self._manifest_rows(list(artifact_members.values()))
@@ -1220,12 +1409,13 @@ class SequencerRunRegistrationServiceMixin:
                     "artifacts": manifest_rows,
                 }
             )
-            artifact_set = self._create_artifact_set_with_members(
+            result_set, artifact_set = self._create_artifact_set_with_members(
                 session,
                 artifact_set_type=ANALYSIS_RESULTS_ARTIFACT_SET_TYPE,
                 label=f"analysis-results:{request_body.analysis_euid}",
                 description="Analysis terminal result artifact set",
                 metadata={
+                    **dict(request_body.metadata),
                     "schema_version": request_body.schema_version,
                     "analysis_euid": request_body.analysis_euid,
                     "run_artifact_set_euid": request_body.run_artifact_set_euid,
@@ -1240,10 +1430,22 @@ class SequencerRunRegistrationServiceMixin:
                         for item in request_body.sample_identifiers
                     ],
                     "registration_contract": "analysis_results.v1",
-                    **dict(request_body.metadata),
                 },
                 members=list(artifact_members.values()),
             )
+            owner_assertions.append(
+                self._native_owner_assertion(
+                    owner_bindings=owner_bindings,
+                    artifact_instance=result_set,
+                    path="",
+                    owner_system="ursa",
+                    entity_type="analysis_execution",
+                    entity_euid=request_body.analysis_euid,
+                    relationship="produced_by_analysis_execution",
+                    source="native_analysis_results_request",
+                )
+            )
+            attach_analysis_result_owner_references(session, owner_assertions)
             event_payload = {
                 "artifact_set_euid": artifact_set["artifact_set_euid"],
                 "analysis_euid": request_body.analysis_euid,
@@ -1251,7 +1453,7 @@ class SequencerRunRegistrationServiceMixin:
                 "command_id": request_body.command_id,
                 "result_status": request_body.result_status,
             }
-            outbox_euid, outbox = self._create_outbox_event(
+            outbox_row, outbox = self._create_outbox_event(
                 session,
                 event_type=ANALYSIS_RESULTS_EVENT_TYPE,
                 payload=event_payload,
@@ -1274,17 +1476,50 @@ class SequencerRunRegistrationServiceMixin:
                 failed=[],
                 registered_at=utc_now_iso(),
                 status="registered",
-                outbox_event_euid=outbox_euid,
+                outbox_event_euid=outbox_row.euid,
             )
-            receipt_euid, receipt_payload = self._create_receipt(session, receipt=receipt)
+            receipt_row, receipt_payload = self._create_receipt(session, receipt=receipt)
             response = {
-                "receipt_euid": receipt_euid,
+                "receipt_euid": receipt_row.euid,
+                **self._registration_owners(
+                    receipt_row, outbox_row, artifact_set, artifact_members
+                ),
                 "receipt": receipt_payload,
                 "artifact_set": artifact_set,
                 "manifest": manifest_rows,
                 "manifest_sha256": manifest_sha256,
                 "outbox_event": outbox,
             }
+            self.backend.update_instance_json(
+                session,
+                receipt_row,
+                {
+                    "analysis_snapshot": {
+                        "schema": SCHEMA,
+                        "request_fingerprint": fingerprint,
+                        "submitted_artifacts": [
+                            artifact.model_dump(mode="json") for artifact in request_body.artifacts
+                        ],
+                        **{
+                            field: response[field]
+                            for field in (
+                                "manifest",
+                                "artifact_set",
+                                "euid_spec_versions",
+                                "euid_tenant_ids",
+                            )
+                        },
+                    }
+                },
+            )
+            bind_snapshot(
+                self,
+                session,
+                result_set,
+                receipt_row,
+                outbox_row,
+                [root_instance, *artifact_instances_by_path.values()],
+            )
             self._store_idempotency(
                 session,
                 operation="analysis_results.register",
@@ -1293,4 +1528,7 @@ class SequencerRunRegistrationServiceMixin:
                 status_code=201,
                 response=response,
             )
+            from dewey_service.registered_multiqc_digest import bind_collection_digests
+
+            bind_collection_digests(self, session, response)
             return 201, response

@@ -2,6 +2,12 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Dewey recipient credentials</title><link rel="stylesheet" href="/static/console.css"></head>
 <body><main class="shell"><section class="panel"><h1>Download credentials</h1>
+<fieldset id="text-size" disabled><legend>Text size across Dayhoff</legend>
+<button type="button" data-step="-1" aria-label="Decrease text size">−</button>
+<output id="font-offset" aria-live="polite"></output>
+<button type="button" data-step="1" aria-label="Increase text size">+</button>
+<button type="button" data-step="reset">Reset</button></fieldset>
+<p id="font-message" role="status"></p>
 <p>Signed in as {{ email }}. Credentials allow reading shares currently granted to you. Choose up to 365 days; the actual deadline is also bounded by your sign-in identity grant. They expire even when a share is indefinite.</p>
 <form id="token-form"><label>Name <input name="name" required maxlength="120" placeholder="Analysis workstation"></label>
 <label>Days <input name="lifetime_days" type="number" min="1" max="365" value="30" required></label>

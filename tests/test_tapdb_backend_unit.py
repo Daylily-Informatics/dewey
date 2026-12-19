@@ -76,7 +76,9 @@ class _FakeSession:
         self.native_objects = {}
         self.native_calls = []
 
-    def query(self, model):
+    def query(self, model, *others):
+        if others:
+            model = (model, *others)
         queue = self.query_map.get(model)
         if not queue:
             raise AssertionError(f"No fake query registered for {model!r}")
@@ -211,7 +213,7 @@ def test_session_scope(monkeypatch) -> None:
         lambda settings, operation, *, commit: {"operation": operation, "commit": commit},
     )
     monkeypatch.setattr(
-        "dewey_service.performance.instrument_engine",
+        "dewey_service.tapdb_backend.instrument_engine",
         lambda engine: calls.append(("engine", engine)),
     )
     with backend.session_scope(commit=True) as active:
@@ -239,6 +241,7 @@ def test_template_definitions_are_required_codes() -> None:
         backend_mod.SHARE_REVISION_TEMPLATE,
         backend_mod.SHARE_ALIAS_TEMPLATE,
         backend_mod.ARTIFACT_LOCATION_REVISION_TEMPLATE,
+        backend_mod.PREFIX_REVISION_TEMPLATE,
         backend_mod.EXTERNAL_OBJECT_TEMPLATE,
         backend_mod.EXTERNAL_OBJECT_RELATION_TEMPLATE,
         backend_mod.LITERATURE_SAVE_TEMPLATE,
@@ -260,6 +263,7 @@ def test_template_definitions_are_required_codes() -> None:
         backend_mod.SHARE_REVISION_TEMPLATE,
         backend_mod.SHARE_ALIAS_TEMPLATE,
         backend_mod.ARTIFACT_LOCATION_REVISION_TEMPLATE,
+        backend_mod.PREFIX_REVISION_TEMPLATE,
         backend_mod.EXTERNAL_OBJECT_TEMPLATE,
         backend_mod.EXTERNAL_OBJECT_RELATION_TEMPLATE,
         backend_mod.LITERATURE_SAVE_TEMPLATE,
@@ -295,7 +299,7 @@ def test_ensure_templates_passes_when_seeded() -> None:
     backend.templates = SimpleNamespace(
         get_template=lambda session, code, *, domain_code=None: (
             calls.append((code, domain_code)),
-            SimpleNamespace(uid=1, instance_prefix="DGX"),
+            SimpleNamespace(uid=1, instance_prefix="DGX", euid_spec_version=None),
         )[1]
     )
 
@@ -312,7 +316,7 @@ def test_ensure_templates_can_verify_startup_subset() -> None:
     def get_template(_session, code, *, domain_code=None):
         calls.append(code)
         if code in backend_mod.BOOT_TEMPLATE_DEFINITIONS:
-            return SimpleNamespace(uid=1, instance_prefix="DGX")
+            return SimpleNamespace(uid=1, instance_prefix="DGX", euid_spec_version=None)
         return None
 
     backend.templates = SimpleNamespace(get_template=get_template)
@@ -335,6 +339,7 @@ def test_create_instance_covers_success_and_missing_template(native_operations) 
         },
         bstatus="",
         is_singleton=False,
+        type="artifact",
         euid="fixture-native-artifact",
         record_revision=1,
     )
@@ -344,6 +349,7 @@ def test_create_instance_covers_success_and_missing_template(native_operations) 
         get_template=lambda session, code, *, domain_code=None: template
     )
     policy = SimpleNamespace(
+        type="registry_policy",
         euid="fixture-native-policy",
         record_revision=1,
         json_addl={"properties": {}, "action_groups": {}, "audit_log": []},
@@ -542,8 +548,10 @@ def test_lineage_helpers_cover_create_delete_and_lists(
         {
             _FakeGenericInstanceModel.uid: [_FakeQuery(first_result=(1,))],
             _FakeLineageModel: [_FakeQuery(first_result=deletable)],
+            (_FakeLineageModel.parent_instance_uid, _FakeGenericInstanceModel): [
+                _FakeQuery(all_result=[(parent.uid, child)]),
+            ],
             _FakeGenericInstanceModel: [
-                _FakeQuery(all_result=[child]),
                 _FakeQuery(all_result=[parent]),
             ],
         }

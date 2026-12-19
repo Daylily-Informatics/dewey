@@ -5,13 +5,14 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 
-from daylily_auth_cognito.browser.session import load_session_principal, store_session_principal
 from daylily_tapdb import generic_instance
 from fastapi import HTTPException
 
 from dewey_service.audit import authenticated_user_email_context
+from dewey_service.browser_identity import load_session_principal
 from dewey_service.rbac import normalize_session_profile
 from dewey_service.registry_access import OPERATION_TEMPLATE, Principal, principal_context
+from dewey_service.staff_session import require_staff_session
 from dewey_service.tapdb_backend import normalize_instance_payload, utc_now_iso
 
 
@@ -47,17 +48,19 @@ def require_preview_configuration(settings):
         raise HTTPException(503, "Report content must have a distinct origin subtree")
 
 
-def establish_session_binding(request, config, *, previous_user=None):
+def establish_session_binding(request, config, *, user, previous_user=None):
     """Called only after a successful verified browser callback."""
     settings = request.app.state.settings
     if not settings.share_session_generation:
         raise HTTPException(503, "Browser session generation is not configured")
-    user = load_session_principal(request)
     if user is None:
         raise HTTPException(401, "Verified callback did not establish a session")
     service = request.app.state.service
     expires = datetime.now(timezone.utc) + timedelta(seconds=config.session_max_age)
-    from dewey_service.recipient_identity import verify_recipient_binding
+    staff = user.app_context.get("staff_session")
+    if staff is not None:
+        expires = min(expires, datetime.fromtimestamp(staff["expires_at"], tz=timezone.utc))
+    from dewey_service.recipient_identity import verify_browser_binding
 
     stored_identity = user.app_context.get("recipient_identity")
     identity = None
@@ -68,8 +71,11 @@ def establish_session_binding(request, config, *, previous_user=None):
             or "recipient_only" not in user.app_context
         ):
             raise HTTPException(401, "Browser identity binding is invalid")
-        identity = verify_recipient_binding(
-            settings, grant_id=stored_identity["grant_id"], revision=stored_identity["revision"]
+        identity = verify_browser_binding(
+            settings,
+            grant_id=stored_identity["grant_id"],
+            revision=stored_identity["revision"],
+            recipient_only=user.app_context["recipient_only"],
         )
         if identity["canonical_user_id"] != user.user_sub or identity["email"] != user.email:
             raise HTTPException(401, "Browser identity changed; sign in again")
@@ -84,7 +90,7 @@ def establish_session_binding(request, config, *, previous_user=None):
         roles=tuple(user.roles),
         groups=tuple(user.cognito_groups),
         internal=(
-            "lsmc:internal-user" in user.cognito_groups
+            "daylily:internal-user" in user.cognito_groups
             or user.email.rpartition("@")[2] in settings.registry_internal_domains
         ),
         identity_grant_id=identity["grant_id"] if identity else "",
@@ -109,16 +115,15 @@ def establish_session_binding(request, config, *, previous_user=None):
                 "status": "active",
                 "actor": user.user_sub,
                 "principal": asdict(actor),
+                "staff_session": staff,
                 "generation": settings.share_session_generation,
                 "created_at": utc_now_iso(),
                 "expires_at": expires.isoformat(),
             },
         )
         binding_euid = row.euid
-    store_session_principal(
-        request,
-        config,
-        replace(user, app_context={**user.app_context, "dewey_session_binding_euid": binding_euid}),
+    return replace(
+        user, app_context={**user.app_context, "dewey_session_binding_euid": binding_euid}
     )
 
 
@@ -176,12 +181,19 @@ def current_session_binding(request, service):
 
 def binding_principal(binding, settings):
     identity = binding["principal"]
-    from dewey_service.recipient_identity import verify_recipient_binding
+    from dewey_service.recipient_identity import verify_browser_binding
 
     if not identity.get("identity_grant_id"):
         raise HTTPException(401, "Report session requires a new verified browser sign-in")
-    current = verify_recipient_binding(
-        settings, grant_id=identity["identity_grant_id"], revision=identity["identity_revision"]
+    if identity.get("recipient_only") is not True:
+        # Isolated report hosts do not receive the management cookie. Check the
+        # child recorded in the native browser binding before serving an asset.
+        require_staff_session(settings, binding.get("staff_session"), subject=identity["subject"])
+    current = verify_browser_binding(
+        settings,
+        grant_id=identity["identity_grant_id"],
+        revision=identity["identity_revision"],
+        recipient_only=identity.get("recipient_only") is True,
     )
     if (
         current["canonical_user_id"] != identity["subject"]
@@ -204,7 +216,7 @@ def binding_principal(binding, settings):
         roles=roles,
         groups=tuple(profile["groups"]),
         internal=(
-            "lsmc:internal-user" in profile["groups"]
+            "daylily:internal-user" in profile["groups"]
             or profile["email"].rpartition("@")[2] in settings.registry_internal_domains
         ),
         identity_grant_id=current["grant_id"],

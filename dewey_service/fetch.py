@@ -54,33 +54,38 @@ def _json_response(payload: dict, *, head=False):
     return response
 
 
-def _listing_page(request, resolved, page, *, path=""):
-    root = fetch_path(resolved["share_euid"], path)
+def _listing_page(request, resolved, page, *, path, access_pins, limit):
     esc = html.escape
+
+    def page_link(**parameters):
+        location = fetch_path(resolved["share_euid"], path, **parameters, **access_pins)
+        return esc(location, quote=True)
+
     rows = "".join(
         f'<tr><td><a href="{esc(item["fetch_path"], quote=True)}">{esc(item["path"])}</a></td>'
-        f"<td>{item['size']:,} B</td></tr>"
+        f"<td>{item['size']:,} B</td>"
+        f"<td>{esc(item.get('read_mode', ''))}</td>"
+        f"<td>{esc(item.get('change_status', ''))}</td></tr>"
         for item in page["items"]
     )
     more = ""
     if page["continuation_token"]:
         more = (
             '<p><a href="'
-            + esc(
-                root + "?" + urlencode({"continuation_token": page["continuation_token"]}),
-                quote=True,
-            )
+            + page_link(continuation_token=page["continuation_token"], limit=limit)
             + '">Next page</a></p>'
         )
     text = (
         '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<link rel="stylesheet" href="/recipient/account?view=appearance.css">'
+        '<link rel="stylesheet" href="/static/console.css">'
         "<title>Shared files · Dewey</title><body><main><h1>"
         + esc(resolved.get("name") or "Shared files")
         + "</h1>"
         '<p>Access is checked for your verified account on every request.</p><nav><a href="'
-        + esc(root + "?format=manifest", quote=True)
+        + page_link(format="manifest")
         + '">Download manifest</a> · <a href="'
-        + esc(root + "?format=tar", quote=True)
+        + page_link(format="tar")
         + '">Download all as TAR</a>'
         ' · <a href="/recipient/account">Account and command-line access</a></nav>'
         "<p>"
@@ -90,8 +95,8 @@ def _listing_page(request, resolved, page, *, path=""):
             if page["incomplete"]
             else " files on this final page."
         )
-        + "</p><table><thead><tr><th>File</th><th>Size</th></tr></thead><tbody>"
-        + (rows or '<tr><td colspan="2">No permitted files on this page.</td></tr>')
+        + "</p><table><thead><tr><th>File</th><th>Size</th><th>Read policy</th><th>Change since registration</th></tr></thead><tbody>"
+        + (rows or '<tr><td colspan="4">No permitted files on this page.</td></tr>')
         + "</tbody></table>"
         + more
         + "</main></body></html>"
@@ -101,7 +106,7 @@ def _listing_page(request, resolved, page, *, path=""):
         headers={
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            "Content-Security-Policy": "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
             "X-Content-Type-Options": "nosniff",
         },
     )
@@ -130,15 +135,28 @@ def attach_fetch_routes(app, service):
         if redirect is not None:
             return redirect
         exact_relative_key(relative_path)
-        if format not in {None, "manifest", "tar"}:
-            raise HTTPException(400, "format must be manifest or tar")
+        if format not in {None, "manifest", "tar", "details"}:
+            raise HTTPException(400, "format must be manifest, details or tar")
         resolved = service.resolve_share_identifier(identifier)
         from dewey_service.services.share_expiry import validate_access_package
-        validate_access_package(request.query_params, resolved)
+
+        access_pins = validate_access_package(request.query_params, resolved)
         if format == "tar":
             if continuation_token:
                 raise HTTPException(400, "A TAR archive always begins with a complete inventory")
             return archive_delivery(request, service, resolved, path=relative_path)
+        if format == "details":
+            page = manifest_page(
+                service,
+                resolved,
+                path=relative_path,
+                limit=limit,
+                continuation_token=continuation_token,
+                access_pins=access_pins,
+            )
+            return _listing_page(
+                request, resolved, page, path=relative_path, access_pins=access_pins, limit=limit
+            )
         if format == "manifest":
             return _json_response(
                 manifest_page(
@@ -147,6 +165,7 @@ def attach_fetch_routes(app, service):
                     path=relative_path,
                     limit=limit,
                     continuation_token=continuation_token,
+                    access_pins=access_pins,
                 ),
                 head=request.method == "HEAD",
             )
@@ -174,9 +193,12 @@ def attach_fetch_routes(app, service):
             path=relative_path,
             limit=limit,
             continuation_token=continuation_token,
+            access_pins=access_pins,
         )
         if _browser(request):
-            return _listing_page(request, resolved, page, path=relative_path)
+            return _listing_page(
+                request, resolved, page, path=relative_path, access_pins=access_pins, limit=limit
+            )
         return _json_response(page, head=request.method == "HEAD")
 
     @app.get("/api/v2/recipient/shares/{identifier}", tags=["Recipient sharing"])
@@ -184,9 +206,10 @@ def attach_fetch_routes(app, service):
         _recipient(request)
         resolved = service.resolve_share_identifier(identifier)
         from dewey_service.services.share_expiry import validate_access_package
-        validate_access_package(request.query_params, resolved)
+
+        access_pins = validate_access_package(request.query_params, resolved)
         # Storage locations and management-only details do not cross this API.
-        return {
+        view = {
             key: resolved[key]
             for key in (
                 "share_euid",
@@ -194,6 +217,7 @@ def attach_fetch_routes(app, service):
                 "name",
                 "policy_revision",
                 "content_mode",
+                "read_mode",
                 "expires_at",
                 "namespaced",
                 "report_entrypoint",
@@ -201,6 +225,8 @@ def attach_fetch_routes(app, service):
             )
             if key in resolved
         }
+        view["fetch_path"] = fetch_path(resolved["share_euid"], **access_pins)
+        return view
 
     @app.get("/api/v2/recipient/shares/{identifier}/contents", tags=["Recipient sharing"])
     def recipient_contents(
@@ -213,9 +239,15 @@ def attach_fetch_routes(app, service):
         _recipient(request)
         resolved = service.resolve_share_identifier(identifier)
         from dewey_service.services.share_expiry import validate_access_package
-        validate_access_package(request.query_params, resolved)
+
+        access_pins = validate_access_package(request.query_params, resolved)
         return _json_response(
             manifest_page(
-                service, resolved, path=path, limit=limit, continuation_token=continuation_token
+                service,
+                resolved,
+                path=path,
+                limit=limit,
+                continuation_token=continuation_token,
+                access_pins=access_pins,
             )
         )

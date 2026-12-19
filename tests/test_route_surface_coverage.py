@@ -228,6 +228,59 @@ def test_routes(client, method, path):
 @pytest.mark.parametrize(
     "method,path,expected",
     [
+        (
+            "POST",
+            "/api/v1/analysis-results/registrations/receipt_euid-fixture/members/artifact_euid-fixture/multiqc-digest",
+            401,
+        ),
+        ("POST", "/api/v1/atlas/artifacts/search", 401),
+        ("GET", "/api/v1/analysis-results/registrations/receipt-fixture", 401),
+        ("POST", "/api/v1/atlas/artifacts/upload-sessions", 401),
+        ("POST", "/api/v1/atlas/artifacts/upload-sessions/complete", 401),
+        ("GET", "/api/v1/atlas/artifacts/euid-fixture", 401),
+        ("POST", "/api/v1/atlas/artifacts/euid-fixture/custody", 401),
+        ("POST", "/api/v1/atlas/artifacts/euid-fixture/ignore", 401),
+        ("GET", "/api/v1/atlas/artifacts/euid-fixture/ocr", 401),
+        ("POST", "/api/v1/atlas/artifacts/euid-fixture/ocr", 401),
+        ("POST", "/api/v1/atlas/artifacts/euid-fixture/shared-custody", 401),
+        ("POST", "/api/v1/atlas/commercial-deliveries", 401),
+        ("GET", "/api/v1/atlas/commercial-deliveries/share_euid-fixture/audit", 401),
+        ("GET", "/api/v1/prefix-revisions/revision_euid-fixture", 401),
+        ("POST", "/api/v1/prefix-revisions/revision_euid-fixture/access", 401),
+        ("POST", "/api/v1/prefix-revisions/revision_euid-fixture/member-handoff", 401),
+        ("GET", "/api/v1/prefix-revisions/revision-fixture/member-sets/set-fixture", 401),
+        ("POST", "/api/v1/prefix-revisions/revision-fixture/member-sets/set-fixture", 401),
+        ("POST", "/api/v1/prefix-revisions/revision_euid-fixture/retention", 401),
+        ("POST", "/api/v1/qeo/report-evidence", 401),
+        ("POST", "/api/v1/qeo/report-source", 401),
+        ("POST", "/api/v1/read-references/view_euid-fixture/access", 401),
+        ("GET", "/api/v1/records/euid-fixture/analysis-controllers", 401),
+        ("GET", "/api/v1/records/euid-fixture/analysis-result-registration", 401),
+        ("POST", "/api/v1/records/euid-fixture/atlas-preview", 401),
+        ("POST", "/api/v1/records/euid-fixture/atlas-preview-image", 401),
+        ("PATCH", "/api/v1/records/euid-fixture/fsx-access", 401),
+        ("GET", "/api/v1/records/euid-fixture/multiqc-bundle", 401),
+        ("POST", "/api/v1/records/euid-fixture/multiqc-bundle", 401),
+        ("POST", "/api/v1/records/euid-fixture/ocr-highlight", 401),
+        ("GET", "/api/v1/records/euid-fixture/predecessors", 401),
+        ("POST", "/api/v1/records/euid-fixture/read-references", 401),
+        ("GET", "/api/v1/records/euid-fixture/replacements", 401),
+        ("PUT", "/api/v1/records/euid-fixture/replacements/replacement_euid-fixture", 401),
+        ("POST", "/api/v1/records/euid-fixture/retention", 401),
+        ("GET", "/api/v1/records/record-fixture/shares", 401),
+        ("GET", "/api/v1/records/euid-fixture/sequencing-inputs", 401),
+        ("PUT", "/api/v1/records/euid-fixture/sequencing-inputs/input_euid-fixture", 401),
+        ("GET", "/api/v1/records/euid-fixture/versions", 401),
+        ("GET", "/api/v1/registry/admin/access/kind-fixture", 401),
+        ("GET", "/api/v1/registry/multiqc-candidates", 401),
+        ("GET", "/api/v1/registry/share-expiry-policy", 401),
+        ("POST", "/api/v1/registry/shares/euid-fixture/revive", 401),
+        ("GET", "/api/v1/reports/report-fixture", 401),
+        ("GET", "/api/v1/storage/downloads/receipt_euid-fixture", 401),
+        ("GET", "/api/v1/storage/downloads/receipt_euid-fixture/pdf-page-1.png", 401),
+        ("GET", "/api/v2/recipient/shares", 401),
+        ("POST", "/recipient/account", 403),
+        ("GET", "/reports/report-fixture", 303),
         ("GET", "/account", 303),
         ("GET", "/add", 303),
         ("GET", "/admin/shares", 303),
@@ -257,20 +310,21 @@ def test_routes(client, method, path):
         ("PATCH", "/api/v1/registry/defaults", 401),
         ("POST", "/api/v1/registry/search", 401),
         ("POST", "/api/v1/registry/search/counts", 401),
-        ("GET", "/api/v1/registry/shares/share-fixture", 403),
-        ("PATCH", "/api/v1/registry/shares/share-fixture", 403),
-        ("GET", "/api/v1/registry/shares/share-fixture/activity", 403),
-        ("GET", "/api/v1/registry/shares/share-fixture/contents", 403),
-        ("POST", "/api/v1/registry/shares/share-fixture/grants/grant-fixture/revoke", 403),
-        ("POST", "/api/v1/registry/shares/share-fixture/invite", 403),
-        ("POST", "/api/v1/registry/shares/share-fixture/revoke", 403),
-        ("POST", "/api/v1/registry/shares/share-fixture/preview", 403),
-        ("POST", "/api/v1/registry/shares/share-fixture/preview/context-fixture/handoff", 403),
-        ("POST", "/api/v1/share-roots", 403),
-        ("POST", "/api/v1/share-roots/root-fixture/subsets", 403),
-        ("POST", "/api/v1/shares/share-fixture/access-package", 403),
-        ("GET", "/api/v1/shares/share-fixture/audit", 403),
-        ("POST", "/api/v1/shares/share-fixture/revoke", 403),
+        ("GET", "/api/v1/registry/shares/share-fixture", 401),
+        ("PATCH", "/api/v1/registry/shares/share-fixture", 401),
+        ("GET", "/api/v1/registry/shares/share-fixture/activity", 401),
+        ("GET", "/api/v1/registry/shares/share-fixture/contents", 401),
+        ("POST", "/api/v1/registry/shares/share-fixture/grants/grant-fixture/revoke", 401),
+        ("POST", "/api/v1/registry/shares/share-fixture/invite", 401),
+        ("POST", "/api/v1/registry/shares/share-fixture/revoke", 401),
+        ("POST", "/api/v1/registry/shares/share-fixture/preview", 401),
+        ("POST", "/api/v1/registry/shares/share-fixture/preview/context-fixture/handoff", 401),
+        ("GET", "/api/v1/share-roots", 401),
+        ("POST", "/api/v1/share-roots", 401),
+        ("POST", "/api/v1/share-roots/root-fixture/subsets", 401),
+        ("POST", "/api/v1/shares/share-fixture/access-package", 401),
+        ("GET", "/api/v1/shares/share-fixture/audit", 401),
+        ("POST", "/api/v1/shares/share-fixture/revoke", 401),
         ("POST", "/api/v1/storage/access", 401),
         ("GET", "/api/v1/storage/buckets", 401),
         ("POST", "/api/v1/storage/deletions/preview", 403),
@@ -282,13 +336,13 @@ def test_routes(client, method, path):
         ("POST", "/api/v1/storage/uploads/operation-fixture/complete", 401),
         ("PUT", "/api/v1/storage/uploads/operation-fixture/parts/1", 401),
         ("POST", "/api/v2/recipient/shares/share-fixture/preview", 403),
-        ("GET", "/previews/retired-fixture.html", 410),
+        ("GET", "/previews/retired-fixture.html", 303),
         ("GET", "/records/record-fixture", 303),
         ("GET", "/sets", 303),
-        ("POST", "/share-roots/create", 403),
-        ("POST", "/share-roots/root-fixture/subsets/create", 403),
-        ("POST", "/shares/create", 403),
-        ("GET", "/shares/share-fixture/files/target-fixture", 403),
+        ("POST", "/share-roots/create", 401),
+        ("POST", "/share-roots/root-fixture/subsets/create", 401),
+        ("POST", "/shares/create", 401),
+        ("GET", "/shares/share-fixture/files/target-fixture", 303),
         ("GET", "/storage", 303),
     ],
 )
@@ -296,7 +350,7 @@ def test_uncovered_routes_reject_anonymous_before_backend_access(
     client, fake_service, method, path, expected
 ):
     """Explicit local requests prove denial/retirement, never count a discovered route as tested."""
-    body = {}
+    body = {"font_size_offset_px": 1} if path == "/recipient/account" else {}
     if path.startswith("/api/v1/annotations/"):
         if path.endswith(("/complete", "/resume")):
             body = {"upload_token": "annotation-upload-fixture"}
@@ -304,6 +358,15 @@ def test_uncovered_routes_reject_anonymous_before_backend_access(
             body = {"target": {}, "target_url": "https://fixture.example.test/report"}
             if "/uploads/" in path:
                 body.update(filename="note.txt", size=1)
+    if path.startswith("/api/v1/qeo/"):
+        from datetime import datetime, timedelta, timezone
+
+        settings = client.app.state.settings
+        settings.qeo_source_token_sha256 = "a" * 64
+        settings.qeo_source_token_expires_at = (
+            datetime.now(timezone.utc) + timedelta(days=1)
+        ).isoformat()
+        settings.qeo_source_s3_roots = ["s3://qeo-fixture/results/"]
     transactions = list(fake_service.backend.commits)
     response = client.request(method, path, json=body, follow_redirects=False)
     assert response.status_code == expected
@@ -311,6 +374,12 @@ def test_uncovered_routes_reject_anonymous_before_backend_access(
         destination = "/login" if path == "/admin/shares" else "/login?" + urlencode({"next": path})
         assert response.headers["location"] == destination
         assert "data-section=" not in response.text
+    elif path == "/recipient/account":
+        assert response.headers["content-type"].startswith("text/html")
+        assert (
+            "Managed sharing requires verified ingress and a current verified-email identity"
+            in response.text
+        )
     elif expected == 403:
         destructive = (
             method == "DELETE" or path.endswith(("/archive", "/abort")) or "/deletions/" in path
@@ -318,21 +387,15 @@ def test_uncovered_routes_reject_anonymous_before_backend_access(
         detail = (
             "Deletion is disabled in Dewey for all users, including administrators."
             if destructive
-            else "Verified sharing ingress is required"
+            else "Managed sharing requires verified ingress and a current verified-email identity"
         )
         assert response.json() == {"detail": detail}
-    elif expected == 410:
-        assert response.headers["content-type"].startswith("text/html")
-        assert response.text == (
-            "Stored-issuer bearer report previews are retired; reopen through a managed share"
-        )
+    elif path.startswith("/api/v1/qeo/"):
+        assert response.json() == {"detail": "Invalid QEO source credential"}
+    elif path == "/api/v2/recipient/shares":
+        assert response.json() == {"detail": "A verified Dewey principal is required"}
     else:
-        detail = (
-            "A single human delegation credential is required"
-            if path.startswith("/api/v1/annotations/")
-            else "A verified Dewey principal is required"
-        )
-        assert response.json() == {"detail": detail}
+        assert response.json() == {"detail": "Sign in to Dewey on Tailscale"}
     assert fake_service.backend.commits == transactions
     assert not fake_service.backend.instances
     assert not fake_service.artifacts and not fake_service.shares
@@ -369,7 +432,25 @@ def test_runtime_route_inventory_covers_first_party_surfaces(monkeypatch) -> Non
     assert missing == [], "\n".join(missing)
 
 
-def test_docs_and_static_runtime_routes_have_direct_request_coverage(client) -> None:
+def test_docs_and_static_runtime_routes_have_direct_request_coverage(client, monkeypatch) -> None:
+    from tests.support.auth_flow import complete_direct
+
+    complete_direct(
+        monkeypatch,
+        client,
+        "operator@staff.example.invalid",
+        "sub-1",
+        "Fixture Operator",
+        ["dewey-readwrite"],
+    )
+    retired = client.get("/previews/retired-fixture.html", follow_redirects=False)
+    assert retired.status_code == 410
+    assert retired.headers["content-type"].startswith("text/html")
+    assert (
+        "Stored-issuer bearer report previews are retired; reopen through a managed share"
+        in retired.text
+    )
+
     openapi = client.get("/openapi.json")
     assert openapi.status_code == 200
     assert "/api/v1/share-references" not in openapi.json()["paths"]

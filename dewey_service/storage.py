@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from dewey_service.performance import measure
+
 _STORAGE_AUTHORIZATION: ContextVar[Any] = ContextVar("dewey_storage_authorization", default=None)
 
 
@@ -58,13 +60,27 @@ class StorageObject:
 class StoragePrefix:
     bucket: str
     prefix: str
+    marker_last_modified: str | None = None
 
 
 class S3StorageClient:
     """Small S3 adapter kept intentionally narrow for Dewey flows."""
 
+    def _reject_session_record_export(self, bucket: str, key: str) -> None:
+        location = getattr(self, "private_session_record_location", None)
+        if location and bucket == location[0] and key.startswith(location[1]):
+            raise StoragePermissionError(
+                "Session records require the private Dewey download gateway"
+            )
+
     def _check(self, bucket: str, key: str, action: str) -> None:
-        authorization = _STORAGE_AUTHORIZATION.get() or getattr(self, "authorization", None)
+        scoped = _STORAGE_AUTHORIZATION.get()
+        if scoped:
+            self._reject_session_record_export(bucket, key)
+        location = getattr(self, "private_manifest_location", None)
+        if scoped and location and bucket == location[0] and key.startswith(location[1]):
+            self.authorization(bucket, key, action=action)
+        authorization = scoped or getattr(self, "authorization", None)
         if authorization is None:
             raise RuntimeError("Storage requires an explicit Dewey authorization provider")
         authorization(bucket, key, action=action)
@@ -124,7 +140,8 @@ class S3StorageClient:
         if str(request_payer or "").strip():
             params["RequestPayer"] = str(request_payer).strip()
         try:
-            response = self._listing_client.head_object(**params)
+            with measure("s3_ms"):
+                response = self._listing_client.head_object(**params)
         except self._client_error as exc:
             raise self._translate_error(exc, bucket=bucket, key=key) from exc
         return self._to_storage_object(bucket=bucket, key=key, response=response)
@@ -200,7 +217,8 @@ class S3StorageClient:
             if value is not None:
                 params[name] = value
         try:
-            return (self._client.head_object if head else self._client.get_object)(**params)
+            with measure("s3_ms"):
+                return (self._client.head_object if head else self._client.get_object)(**params)
         except self._client_error as exc:
             code = str(exc.response.get("Error", {}).get("Code", ""))
             from fastapi import HTTPException
@@ -218,7 +236,9 @@ class S3StorageClient:
                     "Object condition was not satisfied",
                     headers={
                         name: value
-                        for name, value in exc.response.get("ResponseMetadata", {}).get("HTTPHeaders", {}).items()
+                        for name, value in exc.response.get("ResponseMetadata", {})
+                        .get("HTTPHeaders", {})
+                        .items()
                         if name.lower() in {"etag", "last-modified"}
                     },
                 ) from exc
@@ -396,14 +416,25 @@ class S3StorageClient:
             )
         except self._client_error as exc:
             raise self._translate_error(exc, bucket=bucket, key=prefix) from exc
+        # Reuse only exact, zero-byte directory markers in this listing page.
+        # CommonPrefixes alone has no timestamp; never inspect descendants or HEAD markers.
+        marker_dates = {
+            str(item["Key"]): item["LastModified"].isoformat()
+            for item in response.get("Contents", [])
+            if str(item.get("Key") or "").endswith("/")
+            and item.get("Size") == 0
+            and item.get("LastModified") is not None
+        }
         prefixes = [
             StoragePrefix(
                 bucket=bucket,
                 prefix=str(item.get("Prefix") or ""),
+                marker_last_modified=marker_dates.get(str(item.get("Prefix") or "")),
             )
             for item in response.get("CommonPrefixes", [])
             if item.get("Prefix") is not None
         ]
+        prefix_keys = {item.prefix for item in prefixes}
         objects = [
             StorageObject(
                 bucket=bucket,
@@ -413,9 +444,14 @@ class S3StorageClient:
                 content_type=None,
                 storage_class=item.get("StorageClass"),
                 etag=str(item.get("ETag") or "").strip('"') or None,
+                last_modified=item["LastModified"].isoformat()
+                if item.get("LastModified") is not None
+                else None,
             )
             for item in response.get("Contents", [])
-            if item.get("Key") is not None and str(item["Key"]) != prefix
+            if item.get("Key") is not None
+            and str(item["Key"]) != prefix
+            and str(item["Key"]) not in prefix_keys
         ]
         return {
             "prefixes": prefixes,
@@ -454,6 +490,7 @@ class S3StorageClient:
         dest_bucket: str,
         dest_key: str,
     ) -> StorageObject:
+        self._reject_session_record_export(source_bucket, source_key)
         self._check(source_bucket, source_key, "download")
         self._check(dest_bucket, dest_key, "upload")
         source = self.head_object(bucket=source_bucket, key=source_key)
@@ -563,11 +600,15 @@ class S3StorageClient:
         key: str,
         mode: str,
         retain_until: datetime,
+        version_id: str,
     ) -> None:
-        self._check(bucket, key, "delete")
+        if not version_id or version_id == "null":
+            raise ValueError("AWS retention requires a non-null version")
+        self._check(bucket, key, "retention")
         try:
             self._client.put_object_retention(
                 Bucket=bucket,
+                VersionId=version_id,
                 Key=key,
                 Retention={
                     "Mode": str(mode or "GOVERNANCE").strip().upper(),
@@ -585,13 +626,23 @@ class S3StorageClient:
         expires_in: int,
         version_id: str | None = None,
         request_payer: str | None = None,
+        inline_content_type: str | None = None,
     ) -> str:
+        self._reject_session_record_export(bucket, key)
         self._check(bucket, key, "download")
         params: dict[str, Any] = {
             "Bucket": bucket,
             "Key": key,
             "ResponseContentDisposition": "attachment",
         }
+        if inline_content_type is not None:
+            from dewey_service.atlas_documents import PREVIEW_CONTENT_TYPES
+
+            if inline_content_type not in PREVIEW_CONTENT_TYPES:
+                raise ValueError("Unsupported inline preview content type")
+            params["ResponseContentDisposition"] = "inline"
+            params["ResponseContentType"] = inline_content_type
+            params["ResponseCacheControl"] = "private, no-store"
         if version_id:
             params["VersionId"] = version_id
         if str(request_payer or "").strip():

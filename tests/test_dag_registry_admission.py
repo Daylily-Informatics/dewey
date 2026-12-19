@@ -22,7 +22,13 @@ def boundary(monkeypatch):
     settings = SimpleNamespace(
         dag_read_token_sha256=sha256(TOKEN.encode()).hexdigest(),
         dag_read_actor="dewey-dag-reader-offline",
-        registry_internal_domains=[],
+        dag_read_tapdb_config=None,
+        registry_staff_domain="staff.example.invalid",
+        registry_internal_domains=["staff.example.invalid"],
+        auth_mode="cognito",
+        share_trusted_proxy_peer="127.0.0.1",
+        share_ingress_assertion="fixture-ingress",
+        share_ingress_assertion_header="X-Fixture-Ingress",
         registry_service_principals={},
         api_tokens=lambda: set(),
     )
@@ -44,7 +50,9 @@ def boundary(monkeypatch):
     app.add_api_route("/admin", dag, methods=["GET"])
     app.add_api_route("/api/v1/objects", dag, methods=["POST"])
     app.add_middleware(RegistryPrincipalMiddleware)
-    with TestClient(app) as client:
+    with TestClient(
+        app, client=("127.0.0.1", 4300), headers={"X-Fixture-Ingress": "fixture-ingress"}
+    ) as client:
         yield client, reached, profile
 
 
@@ -78,7 +86,7 @@ def test_reader_does_not_gain_write_admin_or_legacy_route_admission(boundary):
     headers = {"Authorization": f"Bearer {TOKEN}"}
     assert client.post("/api/dag/v2/data", headers=headers).status_code == 403
     assert client.post("/api/v1/objects", headers=headers).status_code == 403
-    assert client.get("/admin", headers=headers, follow_redirects=False).status_code == 303
+    assert client.get("/admin", headers=headers, follow_redirects=False).status_code == 403
     assert client.get("/api/dag/data", headers=headers).status_code == 403
     assert reached == []
 
@@ -87,7 +95,8 @@ def test_existing_human_admin_admission_is_preserved(boundary):
     client, reached, profile = boundary
     profile["value"] = {
         "sub": "offline-admin",
-        "email": "admin@example.test",
+        "email": "dag-fixture-admin@staff.example.invalid",
+        "email_verified": True,
         "roles": ["ADMIN"],
         "groups": [],
     }

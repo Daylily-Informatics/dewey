@@ -47,7 +47,7 @@ def test_release_configuration_rejects_missing_or_changed_existing_authority(
         payload["auth"]["external_broker"]["service_token"] = ""
     elif mutation == "bad_callback":
         payload["auth"]["external_broker"]["callback_url"] = (
-            "https://other.example.test/auth/lsmc/callback"
+            "https://other.example.test/auth/daylily/callback"
         )
     elif mutation == "changed_endpoint":
         payload["auth"]["external_broker"]["identity_url"] = "https://login.example.test/changed"
@@ -197,3 +197,12 @@ def test_migration_cli_rejects_unreviewed_inputs_before_database_access(
             digest,
             Path(receipt) if receipt else None,
         )
+
+
+def test_only_the_preserving_sharing_migration_is_selectable():
+    from cli_core_yo.registry import CommandRegistry
+
+    registry = CommandRegistry()
+    db.register(registry, object())
+    assert registry.get_command(("db", "upgrade-sharing")) is None
+    assert registry.get_command(("db", "upgrade-sharing-v3")).callback is db.upgrade_sharing_v3

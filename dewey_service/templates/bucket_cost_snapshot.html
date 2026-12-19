@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>S3 bucket costs · Dewey</title>
+  <link rel="stylesheet" href="{{ static_url('registry.css') }}">
+  <link rel="stylesheet" href="{{ static_url('bucket-costs.css') }}">
+<script src="{{ static_url('dayhoff_typography.js') }}"></script>
+  <script defer src="{{ static_url('account-typography.js') }}"></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/ui">dewey<span>ARTIFACT LIBRARY</span></a>
+  <nav aria-label="Reports">{% for id, label in titles.items() %}<a href="/reports/{{ id }}"{% if id == report %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav>
+  <div class="account-nav">{% include "_account_menu.html" %}</div>
+</header>
+<main class="bucket-costs">
+  <h1>S3 bucket costs</h1>
+  {% if snapshot %}
+  <div class="refresh">
+    <p>Last refreshed <strong>{{ refreshed_display }}</strong> · Every six hours</p>
+    <p>Latest billing observation <strong>{{ snapshot.latest_billing_day or 'None yet' }}</strong></p>
+  </div>
+  {% if snapshot.stale %}<p class="notice" role="status">The scheduled refresh is overdue. The table shows the last published snapshot.</p>{% endif %}
+  <form method="get">
+    <label>From (UTC)<input required type="date" name="start" value="{{ start }}" min="{{ snapshot.start }}" max="{{ snapshot.end }}"></label>
+    <label>Through (UTC)<input required type="date" name="end" value="{{ end }}" min="{{ snapshot.start }}" max="{{ snapshot.end }}"></label>
+    <button type="submit">Apply dates</button>
+    <span>Cached dates {{ snapshot.start }} through {{ snapshot.end }}</span>
+  </form>
+  {% if snapshot.partial %}<p class="notice">The selected dates extend beyond the snapshot. Totals cover only cached billing observations.</p>{% endif %}
+  {% if not snapshot.includes_whole_buckets %}<p class="notice" role="status">This snapshot omits shared buckets without measured allocations. Its subtotal is incomplete. The next scheduled refresh will publish whole-bucket charges and allocation coverage.</p>{% endif %}
+  {% for currency, values in totals.items() %}
+    <dl class="summary">
+      {% if snapshot.includes_whole_buckets %}<div><dt>Whole-bucket charges in AWS CUR</dt><dd>{{ currency }} {{ '{:,.2f}'.format(values.whole_bucket_billed) }}</dd></div>{% endif %}
+      {% for field, label in [('in_scope','Attributed to Dewey'),('billed','Owned bucket charges'),('allocated','Measured share of shared buckets')] %}
+      <div><dt>{{ label }}</dt><dd>{{ currency }} {{ '{:,.2f}'.format(values[field]) }}</dd></div>
+      {% endfor %}
+    </dl>
+  {% endfor %}
+  {% if rows %}
+  <div class="section-title"><h2>Daily charges</h2><span>{{ row_count }} entries · {{ billing_observations|length }} billing dates</span></div>
+  <div class="table-scroll" tabindex="0" aria-label="Daily bucket charges">
+    <table><thead><tr><th scope="col">Date (UTC)</th><th scope="col">Bucket</th><th scope="col">Ownership</th><th scope="col">Region</th><th scope="col">Storage class</th><th scope="col">Charge</th><th scope="col">Currency</th>{% if snapshot.includes_whole_buckets %}<th scope="col">Whole bucket</th><th scope="col">Attribution evidence</th>{% endif %}<th scope="col">Owned charges</th><th scope="col">Measured shared charges</th><th scope="col">Unassigned</th><th scope="col">Attributed to Dewey</th></tr></thead>
+    <tbody>{% for row in rows %}<tr>
+      {% for key in ['date','bucket','ownership','region','storage_class','charge_category','currency'] %}<td>{{ row[key] }}</td>{% endfor %}
+      {% if snapshot.includes_whole_buckets %}<td class="numeric">{{ '{:,.4f}'.format(row.whole_bucket_billed|float) }}</td><td>{{ row.allocation_coverage }}</td>{% endif %}
+      {% for key in ['billed','allocated','unassigned','in_scope'] %}<td class="numeric">{% if row.allocation_coverage == 'Unmeasured' and key in ['allocated','in_scope'] %}—{% else %}{{ '{:,.4f}'.format(row[key]|float) }}{% endif %}</td>{% endfor %}
+    </tr>{% endfor %}</tbody></table>
+  </div>
+  {% if pages > 1 %}<nav class="pager" aria-label="Charge pages">
+    {% if page > 1 %}<a href="?start={{ start }}&amp;end={{ end }}&amp;page={{ page - 1 }}">Previous</a>{% endif %}
+    <span>Page {{ page }} of {{ pages }}</span>
+    {% if page < pages %}<a href="?start={{ start }}&amp;end={{ end }}&amp;page={{ page + 1 }}">Next</a>{% endif %}
+  </nav>{% endif %}
+  {% else %}<p>No billed observations for the selected dates.</p>{% endif %}
+  <details><summary>Coverage and refresh cost</summary>
+    <p>{{ note }}</p>
+    <p>Billing dates in this selection: {{ billing_observations|join(', ') or 'none' }}.</p>
+    <p>The last refresh scanned {{ '%.2f'|format(snapshot.scanned_bytes / 1000000000) }} GB across two Athena queries. Viewing or filtering this snapshot starts no query.</p>
+  </details>
+  {% else %}<p role="status">{{ note }}</p>{% endif %}
+</main>
+</body></html>

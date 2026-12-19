@@ -97,7 +97,10 @@ def test_share_lookup_and_external_object_relation_routes(client, fake_service) 
         },
     )
     assert share.status_code == 403
-    assert share.json()["detail"] == "Verified sharing ingress is required"
+    assert (
+        share.json()["detail"]
+        == "Managed sharing requires verified ingress and a current verified-email identity"
+    )
     assert fake_service.shares == {}
 
     fetched_share = client.get(
@@ -105,7 +108,10 @@ def test_share_lookup_and_external_object_relation_routes(client, fake_service) 
         headers={"Authorization": "Bearer token-123"},
     )
     assert fetched_share.status_code == 403
-    assert fetched_share.json()["detail"] == "Verified sharing ingress is required"
+    assert (
+        fetched_share.json()["detail"]
+        == "Managed sharing requires verified ingress and a current verified-email identity"
+    )
 
     listed_shares = client.get(
         f"/api/v1/artifacts/{artifact['artifact_euid']}/shares",

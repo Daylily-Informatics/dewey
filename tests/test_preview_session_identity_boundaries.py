@@ -5,9 +5,9 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from daylily_auth_cognito.browser.session import SessionPrincipal, load_session_principal
 from fastapi import HTTPException, Request
 
+from dewey_service.browser_identity import SessionPrincipal
 from dewey_service.preview_sessions import binding_principal, establish_session_binding
 from tests.test_report_preview_attribution import ACTOR
 from tests.test_report_preview_attribution import preview as preview
@@ -16,16 +16,23 @@ from tests.test_report_preview_attribution import preview as preview
 def callback_request(p, context):
     p.app.state.service = p.service
     user = SessionPrincipal(
-        user_sub=ACTOR.subject, email=ACTOR.email, roles=list(ACTOR.roles), app_context=context
+        user_sub=ACTOR.subject,
+        name=None,
+        cognito_groups=[],
+        auth_mode="external_broker",
+        email=ACTOR.email,
+        roles=list(ACTOR.roles),
+        app_context=context,
     )
     request = Request(
         {
             "type": "http",
             "method": "GET",
-            "path": "/auth/lsmc/callback",
+            "path": "/auth/daylily/callback",
             "headers": [],
             "app": p.app,
-            "session": user.to_session_dict(),
+            "state": {"dewey_principal": user},
+            "session": {},
         }
     )
     config = SimpleNamespace(
@@ -63,12 +70,16 @@ def test_verified_callback_caps_native_session_at_identity_expiry_and_revokes_pr
     request, config = callback_request(p, identity_context())
     previous = SessionPrincipal(
         user_sub=ACTOR.subject,
+        name=None,
+        cognito_groups=[],
+        auth_mode="external_broker",
         email=ACTOR.email,
         roles=list(ACTOR.roles),
         app_context={"dewey_session_binding_euid": p.binding.euid},
     )
-    establish_session_binding(request, config, previous_user=previous)
-    current = load_session_principal(request)
+    current = establish_session_binding(
+        request, config, user=request.state.dewey_principal, previous_user=previous
+    )
     persisted = next(
         row
         for row in p.database.rows
@@ -93,7 +104,7 @@ def test_invalid_callback_identity_is_rejected_before_native_binding_creation(pr
     request, config = callback_request(preview, context)
     before = len(preview.database.rows)
     with pytest.raises(HTTPException) as failure:
-        establish_session_binding(request, config)
+        establish_session_binding(request, config, user=request.state.dewey_principal)
     assert failure.value.status_code == 401 and len(preview.database.rows) == before
 
 
@@ -112,14 +123,13 @@ def test_callback_identity_mismatch_cannot_rebind_browser_session(preview, monke
     )
     before = len(preview.database.rows)
     with pytest.raises(HTTPException) as failure:
-        establish_session_binding(request, config)
+        establish_session_binding(request, config, user=request.state.dewey_principal)
     assert failure.value.status_code == 401 and len(preview.database.rows) == before
 
 
 def test_ordinary_browser_binding_keeps_console_session_without_share_identity(preview):
     request, config = callback_request(preview, {})
-    establish_session_binding(request, config)
-    user = load_session_principal(request)
+    user = establish_session_binding(request, config, user=request.state.dewey_principal)
     row = next(
         row
         for row in preview.database.rows
@@ -132,8 +142,23 @@ def test_ordinary_browser_binding_keeps_console_session_without_share_identity(p
     assert failure.value.status_code == 401
 
 
-def test_verified_binding_without_current_dewey_role_is_forbidden(preview):
-    stored = {"principal": {**asdict(ACTOR), "recipient_only": False, "groups": []}}
+def test_staff_preview_without_a_child_requires_a_new_login(preview):
+    stored = {"principal": {**asdict(ACTOR), "recipient_only": False}}
     with pytest.raises(HTTPException) as failure:
         binding_principal(stored, preview.settings)
+    assert failure.value.status_code == 401
+    assert failure.value.detail == "staff_session_ended"
+
+
+def test_verified_binding_without_current_dewey_role_is_forbidden(preview, monkeypatch):
+    checked = []
+    monkeypatch.setattr(
+        "dewey_service.preview_sessions.require_staff_session",
+        lambda settings, value, subject: checked.append((value, subject)),
+    )
+    stored = {"principal": {**asdict(ACTOR), "recipient_only": False, "groups": []}}
+    stored["staff_session"] = {"child_id": "fixture-report"}
+    with pytest.raises(HTTPException) as failure:
+        binding_principal(stored, preview.settings)
+    assert checked == [(stored["staff_session"], ACTOR.subject)]
     assert failure.value.status_code == 403

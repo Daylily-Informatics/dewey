@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }} · Dewey</title><link rel="stylesheet" href="{{ static_url('registry.css') }}"><script src="{{ static_url('dayhoff_typography.js') }}"></script>
+  <script defer src="{{ static_url('account-typography.js') }}"></script>
+</head><body>
+<header class="topbar"><a class="brand" href="/ui">dewey<span>ARTIFACT LIBRARY</span></a>
+<nav aria-label="Reports">{% for id,label in titles.items() %}<a href="/reports/{{ id }}?start={{ start }}&amp;end={{ end }}"{% if id == report %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav>
+<div class="account-nav">{% include "_account_menu.html" %}</div>
+</header>
+<main><h1>{{ title }}</h1><form method="get" class="inline"><label>From (UTC) <input required name="start" type="date" value="{{ start }}"></label>
+<label>Through (UTC) <input required name="end" type="date" value="{{ end }}"></label>
+{% if report == 'prefixes' %}<label>Bucket <input required name="bucket" value="{{ bucket }}"></label><label>Prefixes, one per line <textarea name="prefixes">{{ prefixes }}</textarea></label>{% endif %}
+{% if report == 'sharing' %}<label>Domain <input name="domain" value="{{ domain }}"></label>{% endif %}<button>Show report</button></form>
+<p>{{ note }}</p>{% if reconciliation %}<table><thead><tr><th>Currency</th><th>In-scope cost</th><th>Allocated to recipients</th><th>Unassigned</th></tr></thead><tbody>{% for cur, v in reconciliation.items() %}<tr><td>{{ cur }}</td><td>{{ v.in_scope_billed_or_allocated }}</td><td>{{ v.recipient_allocated }}</td><td>{{ v.unassigned }}</td></tr>{% endfor %}</tbody></table>{% endif %}{% if roots %}<p>Included roots {% for key in roots %}<code>{{ key or '/' }}</code> {% endfor %}</p>{% endif %}
+{% if billing_observations is defined %}<details><summary>Dates with matching billing records ({{ billing_observations|length }})</summary>{{ billing_observations|join(', ') or 'No observations' }}</details>{% endif %}
+{% if rows %}{% set cols = {'sharing':['domain','recipient','logical_accesses','transfer_attempts','bytes_served','currency','request_cost','delivery_cost','unassigned','reason'], 'buckets':['date','bucket','ownership','region','storage_class','charge_category','currency','billed','allocated','unassigned','in_scope'], 'prefixes':['date','bucket','gets','heads','bytes_downloaded','coverage']}[report] %}
+<div style="overflow:auto"><table><thead><tr>{% for col in cols %}<th scope="col">{{ col|replace('_',' ')|capitalize }}</th>{% endfor %}</tr></thead><tbody>
+{% for row in rows %}<tr>{% for col in cols %}<td>{% if col == 'domain' and row.domain %}<a href="?start={{ start }}&amp;end={{ end }}&amp;domain={{ row.domain|urlencode }}">{{ row.domain }}</a>{% else %}{{ row.get(col) if row.get(col) is not none else '—' }}{% endif %}</td>{% endfor %}</tr>{% endfor %}
+</tbody></table></div>{% else %}<p>No observations for this selection.</p>{% endif %}
+{% if query_id %}<p class="muted">Athena query <code>{{ query_id }}</code></p>{% endif %}</main></body></html>

@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlparse
 
 import yaml
 
@@ -12,26 +10,15 @@ from dewey_service.services.base import BaseDeweyService
 
 
 def _login_operator(monkeypatch, client, *, groups=None) -> None:
-    monkeypatch.setattr(
-        "daylily_auth_cognito.browser.session.exchange_authorization_code_async",
-        lambda **kwargs: asyncio.sleep(0, result={"id_token": "header.payload.sig"}),
-    )
-    monkeypatch.setattr(
-        "dewey_service.auth.decode_jwt_claims_noverify",
-        lambda token: {
-            "email": "operator@lsmc.bio",
-            "sub": "sub-1",
-            "cognito:groups": groups or ["operators"],
-        },
-    )
+    from tests.support.auth_flow import complete_direct
 
-    login = client.get("/auth/login", follow_redirects=False)
-    parsed = urlparse(login.headers["location"])
-    state = parse_qs(parsed.query)["state"][0]
-    client.get(
-        "/auth/callback",
-        params={"code": "code-1", "state": state},
-        follow_redirects=False,
+    complete_direct(
+        monkeypatch,
+        client,
+        "operator@staff.example.invalid",
+        "sub-1",
+        "Fixture Operator",
+        groups or ["dewey-readwrite"],
     )
 
 
@@ -124,26 +111,15 @@ def test_base_service_anomaly_response_includes_canonical_and_legacy_fields(monk
 
 
 def test_admin_page_links_to_anomaly_view(monkeypatch, client) -> None:
-    monkeypatch.setattr(
-        "daylily_auth_cognito.browser.session.exchange_authorization_code_async",
-        lambda **kwargs: asyncio.sleep(0, result={"id_token": "header.payload.sig"}),
-    )
-    monkeypatch.setattr(
-        "dewey_service.auth.decode_jwt_claims_noverify",
-        lambda token: {
-            "email": "admin@lsmc.bio",
-            "sub": "sub-admin",
-            "cognito:groups": ["platform-admin"],
-        },
-    )
+    from tests.support.auth_flow import complete_direct
 
-    login = client.get("/auth/login", follow_redirects=False)
-    parsed = urlparse(login.headers["location"])
-    state = parse_qs(parsed.query)["state"][0]
-    client.get(
-        "/auth/callback",
-        params={"code": "code-1", "state": state},
-        follow_redirects=False,
+    complete_direct(
+        monkeypatch,
+        client,
+        "admin@staff.example.invalid",
+        "sub-admin",
+        "Fixture Operator",
+        ["platform-admin"],
     )
 
     response = client.get("/admin")
@@ -157,26 +133,15 @@ def test_admin_page_links_to_anomaly_view(monkeypatch, client) -> None:
 
 
 def test_admin_page_updates_managed_artifact_bucket(monkeypatch, client, tmp_path) -> None:
-    monkeypatch.setattr(
-        "daylily_auth_cognito.browser.session.exchange_authorization_code_async",
-        lambda **kwargs: asyncio.sleep(0, result={"id_token": "header.payload.sig"}),
-    )
-    monkeypatch.setattr(
-        "dewey_service.auth.decode_jwt_claims_noverify",
-        lambda token: {
-            "email": "admin@lsmc.bio",
-            "sub": "sub-admin",
-            "cognito:groups": ["platform-admin"],
-        },
-    )
+    from tests.support.auth_flow import complete_direct
 
-    login = client.get("/auth/login", follow_redirects=False)
-    parsed = urlparse(login.headers["location"])
-    state = parse_qs(parsed.query)["state"][0]
-    client.get(
-        "/auth/callback",
-        params={"code": "code-1", "state": state},
-        follow_redirects=False,
+    complete_direct(
+        monkeypatch,
+        client,
+        "admin@staff.example.invalid",
+        "sub-admin",
+        "Fixture Operator",
+        ["platform-admin"],
     )
 
     config_path = tmp_path / "dewey-config-local.yaml"

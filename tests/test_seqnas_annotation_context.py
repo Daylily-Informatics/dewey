@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from daylily_tapdb.euid import HISTORICAL_SPEC_VERSION
 from fastapi import HTTPException
 from itsdangerous import URLSafeTimedSerializer
 
@@ -69,7 +70,7 @@ def test_temporary_annotation_identity_is_explicitly_opaque():
 
 def test_existing_item_replay_rechecks_human_edit_access_before_returning():
     calls = []
-    record = SimpleNamespace(euid="fixture-file")
+    record = SimpleNamespace(euid="fixture-file", tenant_id=None, euid_spec_version=None)
 
     def find(session, euid, **kwargs):
         calls.append((euid, kwargs))
@@ -85,7 +86,11 @@ def test_existing_item_replay_rechecks_human_edit_access_before_returning():
     )
     actor = Principal(subject="human-one", internal=True, roles=("READ_WRITE",))
     result = api.link_context(service, actor, "fixture-file", str(uuid4()), context())
-    assert result == {"euid": "fixture-file"}
+    assert result == {
+        "euid": "fixture-file",
+        "euid_spec_version": HISTORICAL_SPEC_VERSION,
+        "tenant_id": None,
+    }
     assert calls == [("fixture-file", {"action": "edit", "lock": True})]
 
 

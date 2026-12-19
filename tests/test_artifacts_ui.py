@@ -1,40 +1,58 @@
 from __future__ import annotations
 
-import asyncio
 import io
-import json
 import zipfile
-from urllib.parse import parse_qs, urlparse
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
 
+from daylily_tapdb.euid import HISTORICAL_SPEC_VERSION
 from fastapi.testclient import TestClient
 
 from dewey_service.app import create_app
+from tests.test_sharing_policy_branch_coverage_v12 import harness
 
 
 def _login_user(monkeypatch, client, groups: list[str] | None = None) -> None:
-    monkeypatch.setattr(
-        "daylily_auth_cognito.browser.session.exchange_authorization_code_async",
-        lambda **kwargs: asyncio.sleep(0, result={"id_token": "header.payload.sig"}),
+    from tests.support.auth_flow import complete_direct
+
+    callback = complete_direct(
+        monkeypatch,
+        client,
+        "operator@staff.example.invalid",
+        "sub-1",
+        "Fixture Operator",
+        groups or ["dewey-readwrite"],
     )
-    monkeypatch.setattr(
-        "dewey_service.auth.decode_jwt_claims_noverify",
-        lambda token: {
-            "email": "operator@lsmc.bio",
-            "sub": "sub-1",
-            "cognito:groups": groups or ["dewey-readwrite"],
+    assert callback.status_code == 303
+    assert callback.headers["location"] == "/ui"
+
+
+def _create_personal_share(client, euid, *, kind="artifact_object", hours=24):
+    """Submit the per-selection request made by share-forms.js."""
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
+    response = client.post(
+        "/api/v1/shares",
+        headers={"Idempotency-Key": f"download-{euid}"},
+        json={
+            "target_kind": kind,
+            "target_euid": euid,
+            "name": f"Download {euid}",
+            "purpose": "download",
+            "allowed_users": ["operator@staff.example.invalid"],
+            "delivery_modes": ["gateway"],
+            "expires_at": expires_at,
         },
     )
-
-    login = client.get("/auth/login", follow_redirects=False)
-    parsed = urlparse(login.headers["location"])
-    state = parse_qs(parsed.query)["state"][0]
-    callback = client.get(
-        "/auth/callback",
-        params={"code": "code-1", "state": state},
-        follow_redirects=False,
-    )
-    assert callback.status_code == 302
-    assert callback.headers["location"] == "/ui"
+    assert response.status_code == 200
+    share = response.json()
+    assert share["status_code"] == 201
+    assert share["target_kind"] == kind
+    assert share["target_euid"] == euid
+    assert share["delivery_modes"] == ["gateway"]
+    assert share["allowed_users"] == ["operator@staff.example.invalid"]
+    assert share["expires_at"] == expires_at and "ttl_seconds" not in share
+    assert "presigned_s3" not in response.text
+    return share
 
 
 def test_artifacts_page_requires_login_and_serves_bulk_template(monkeypatch, client) -> None:
@@ -143,9 +161,12 @@ def test_artifacts_register_search_download_and_artifact_share(
     )
     assert search.status_code == 200
     assert "4 matches" in search.text
-    assert "AT-000001" in search.text
-    assert 'href="/artifacts/euid/AT-000001"' in search.text
-    assert 'action="/artifacts/euid/AT-000001/download"' in search.text
+    first_euid = first_artifact["artifact_euid"]
+    assert f'href="/artifacts/euid/{first_euid}"' in search.text
+    assert f'href="/records/{first_euid}"' in search.text
+    assert f'action="/artifacts/euid/{first_euid}/download"' not in search.text
+    assert 'data-create-links data-email="operator@staff.example.invalid"' in search.text
+    assert "/static/share-forms.js" in search.text
 
     export = client.post(
         "/artifacts/search/export",
@@ -176,22 +197,9 @@ def test_artifacts_register_search_download_and_artifact_share(
     assert "local-report.txt" in names
     assert "local-report.txt.dewey.yaml" in names
 
-    share = client.post(
-        "/artifacts/share",
-        data={
-            "artifact_euids": selected,
-            "share_ttl_hours": "24",
-            "artifact_search_form_state": json.dumps(
-                {
-                    "artifact_filter_study_id": "STUDY-42",
-                    "artifact_match_mode": "exact",
-                }
-            ),
-        },
-    )
-    assert share.status_code == 403
-    assert "current verified-email identity" in share.text
-    assert fake_service.shares == {}
+    for euid in selected:
+        _create_personal_share(client, euid)
+    assert {row["target_euid"] for row in fake_service.shares.values()} == set(selected)
 
     recent = client.get("/artifacts?section=recent_artifacts")
     assert recent.status_code == 200
@@ -214,7 +222,7 @@ def test_artifact_dag_page_and_storage_browser_routes(
         data={
             "root_uri": "s3://bucket-7/runs/RUN504352/2026/504352-20260404_1215/",
             "platform": "ultima",
-            "owner_email": "johnm@lsmc.com",
+            "owner_email": "owner@staff.example.invalid",
             "finalize": "no",
         },
     )
@@ -246,7 +254,7 @@ def test_artifact_dag_page_and_storage_browser_routes(
     assert graph_payload["edges"]
 
 
-def test_artifact_detail_page_and_direct_download_redirect(
+def test_artifact_detail_page_and_authenticated_download_package(
     monkeypatch, client, fake_service
 ) -> None:
     _login_user(monkeypatch, client)
@@ -271,36 +279,34 @@ def test_artifact_detail_page_and_direct_download_redirect(
     assert record.json()["original_filename"] == "detail-report.txt"
     assert record.json()["storage_uri"].startswith("s3://")
 
-    download = client.post(
-        f"/artifacts/euid/{artifact_euid}/download",
-        data={"share_duration_days": "1.25"},
-        follow_redirects=False,
-    )
-    assert download.status_code == 403, download.text
-    assert "current verified-email identity" in download.text
-    assert "location" not in download.headers
-    assert fake_service.shares == {}
-
-    opened = client.post(
-        "/shares/share-fixture/access-package",
-        data={"delivery_mode": "presigned_s3", "signed_ttl_seconds": "300"},
-    )
-    assert opened.status_code == 403
-    assert opened.json()["detail"] == "Verified sharing ingress is required"
-    assert "signed_url" not in opened.text
+    share = _create_personal_share(client, artifact_euid, hours=30)
+    path = f"/api/v1/shares/{share['share_euid']}"
+    retired = client.post(f"{path}/access-package", json={"delivery_mode": "presigned_s3"})
+    assert retired.status_code == 422
+    assert retired.json()["detail"][0]["loc"] == ["body", "delivery_mode"]
+    assert "signed_url" not in retired.text
+    opened = client.post(f"{path}/access-package", json={"delivery_mode": "gateway"})
+    assert opened.status_code == 200
+    package = opened.json()
+    assert package["delivery_mode"] == "gateway"
+    assert package["share_euid"] == share["share_euid"]
+    fetch = f"/fetch/{share['share_euid']}"
+    pins = "policy_revision=1&activation_generation=0"
+    assert package["browser_path"] == f"{fetch}?{pins}"
+    assert package["manifest_path"] == f"{fetch}?format=manifest&{pins}"
+    assert package["archive_path"] == f"{fetch}?format=tar&{pins}"
+    assert "signed_url" not in opened.text and "presigned_s3" not in opened.text
 
     shares = client.get("/shares")
-    assert shares.status_code == 403
-    assert shares.json()["detail"] == "Verified sharing ingress is required"
-
-    revoke = client.post(
-        "/shares/share-fixture/revoke",
-        data={"return_to": "artifact"},
-        follow_redirects=False,
+    assert shares.status_code == 200
+    assert 'data-section="Sharing"' in shares.text
+    revoke = client.post(f"{path}/revoke", json={"policy_revision": share["policy_revision"]})
+    assert revoke.status_code == 200
+    assert revoke.json()["policy_revision"] == share["policy_revision"] + 1
+    assert fake_service.shares[share["share_euid"]]["status"] == "revoked"
+    assert (
+        client.post(f"{path}/access-package", json={"delivery_mode": "gateway"}).status_code == 410
     )
-    assert revoke.status_code == 403
-    assert revoke.json()["detail"] == "Verified sharing ingress is required"
-    assert fake_service.shares == {}
 
 
 def test_artifacts_register_infers_artifact_type_from_extension(
@@ -384,7 +390,9 @@ def test_artifacts_bulk_directory_limit_and_artifact_set_routes(
     )
     assert create.status_code == 200
     assert "Latest Artifact Set" in create.text
-    created_set = fake_service.artifact_sets["AS-000002"]
+    created_set = next(
+        item for item in fake_service.artifact_sets.values() if item["label"] == "Selected Results"
+    )
     assert created_set["label"] == "Selected Results"
     assert created_set["member_count"] == 2
     assert created_set["metadata"]["program"] == "oncology"
@@ -412,29 +420,27 @@ def test_artifacts_bulk_directory_limit_and_artifact_set_routes(
     assert set_export_payload["row_count"] == 1
     assert set_export_payload["items"][0]["record_type"] == "artifact_set"
 
+    assert (
+        'data-share-form="personal-set" data-email="operator@staff.example.invalid"'
+        in set_search.text
+    )
+    set_euid = created_set["artifact_set_euid"]
     set_share = client.post(
-        "/artifacts/sets/share",
-        data={
-            "selected_artifact_set_euid": created_set["artifact_set_euid"],
-            "share_transport": "rclone_http",
-            "share_duration_days": "1",
-            "share_bucket": "managed-bucket",
-            "share_host": "shares.example.com",
-            "share_port": "8088",
-            "share_user": "operator",
-            "share_password": "secret",
-            "artifact_set_search_form_state": json.dumps(
-                {
-                    "artifact_set_label": "Selected Results",
-                    "artifact_set_match_mode": "exact",
-                }
-            ),
+        "/api/v1/shares",
+        headers={"Idempotency-Key": "unsupported-set-transport"},
+        json={
+            "target_kind": "artifact_set",
+            "target_euid": set_euid,
+            "delivery_modes": ["rclone_http"],
+            "allowed_users": ["operator@staff.example.invalid"],
         },
     )
-    assert set_share.status_code == 403
-    assert "current verified-email identity" in set_share.text
-    assert "Latest Set Share" not in set_share.text
+    assert set_share.status_code == 422
+    assert set_share.json()["detail"][0]["loc"] == ["body", "delivery_modes", 0]
     assert fake_service.shares == {}
+    assert "share_password" not in set_search.text
+    managed = _create_personal_share(client, set_euid, kind="artifact_set")
+    assert set(fake_service.shares) == {managed["share_euid"]}
     assert fake_service.artifact_sets[created_set["artifact_set_euid"]] == created_set
     assert len(fake_service.artifacts) == 2
 
@@ -447,7 +453,7 @@ def test_artifact_detail_external_reference_validate_and_create(
             "service_id": "ursa",
             "base_url": "https://localhost:8913",
             "object_path": "/api/dag/v2/object/{euid}",
-            "detail_url_template": "https://ursa.dev.lsmc.life/object/{euid}",
+            "detail_url_template": "https://ursa.dev.science.example.invalid/object/{euid}",
             "verify_ssl": False,
             "dag_read_token": "native-read-token",
         }
@@ -463,6 +469,7 @@ def test_artifact_detail_external_reference_validate_and_create(
                 "euid": "Z-RGX-15T",
                 "display_label": "Result Graph",
                 "record_type": "instance",
+                "euid_spec_version": HISTORICAL_SPEC_VERSION,
                 "tenant_id": None,
                 "category": "analysis",
                 "type": "run-linked",
@@ -506,7 +513,14 @@ def test_artifact_detail_external_reference_validate_and_create(
         _validate_manifest,
     )
     app = create_app(settings=test_settings, service=fake_service)
-    with TestClient(app, base_url="https://localhost:8914") as local_client:
+    with TestClient(
+        app,
+        base_url=test_settings.share_application_origin,
+        client=(test_settings.share_trusted_proxy_peer, 4300),
+        headers={
+            test_settings.share_ingress_assertion_header: test_settings.share_ingress_assertion
+        },
+    ) as local_client:
         _login_user(monkeypatch, local_client)
         register = local_client.post(
             "/artifacts/register",
@@ -549,7 +563,7 @@ def test_artifact_detail_external_reference_requires_explicit_targets(monkeypatc
     assert "external_reference_targets is required" in validate.text
 
 
-def test_artifact_detail_rejects_invalid_share_days(monkeypatch, client) -> None:
+def test_artifact_detail_rejects_invalid_share_days(monkeypatch, client, fake_service) -> None:
     _login_user(monkeypatch, client)
     register = client.post(
         "/artifacts/register",
@@ -557,13 +571,28 @@ def test_artifact_detail_rejects_invalid_share_days(monkeypatch, client) -> None
         files=[("file_data", ("duration-report.txt", b"alpha", "text/plain"))],
     )
     assert register.status_code == 200
-    artifact_euid = "AT-000001"
+    # Use an external recipient so the 365-day ceiling applies.
+    # Use the real sharing policy with offline persistence for the registered object.
+    artifact_euid, artifact = next(iter(fake_service.artifacts.items()))
+    h = harness()
+    h.artifact(artifact_euid, **artifact)
+    h.service._dispatch_share_notifications = Mock(return_value=[])
+    monkeypatch.setattr(fake_service, "create_share", h.service.create_share)
     too_long = client.post(
-        f"/artifacts/euid/{artifact_euid}/download",
-        data={"share_duration_days": "365.01"},
+        "/api/v1/shares",
+        headers={"Idempotency-Key": "external-share-too-long"},
+        json={
+            "target_kind": "artifact_object",
+            "target_euid": artifact_euid,
+            "allowed_users": ["recipient@example.test"],
+            "delivery_modes": ["gateway"],
+            "expires_at": (datetime.now(timezone.utc) + timedelta(days=365.01)).isoformat(),
+        },
     )
     assert too_long.status_code == 400
-    assert "at most 365.0" in too_long.text
+    assert "within 365 days" in too_long.json()["detail"]
+    assert not any(item.type == "share" for item in h.rows)
+    h.service._dispatch_share_notifications.assert_not_called()
 
 
 def test_gui_quick_registration_preserves_native_conflict(monkeypatch, client, fake_service):

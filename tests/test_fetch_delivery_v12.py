@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from dewey_service.fetch import attach_fetch_routes
-from dewey_service.registry_access import Principal, principal_context
+from dewey_service.registry_access import Principal, principal, principal_context
 from dewey_service.share_context import share_context_context
 from dewey_service.share_exports import (
     AuditedArchiveResponse,
@@ -25,6 +25,8 @@ from dewey_service.share_exports import (
     member_path,
     selection,
 )
+from dewey_service.tapdb_backend import SHARE_GRANT_TEMPLATE
+from tests.test_recipient_tokens_v12 import Backend
 
 ACTOR = Principal(
     subject="recipient-fixture",
@@ -83,6 +85,20 @@ class Service:
     def __init__(self, objects=None):
         self.storage = Storage(objects or {"source/file.txt": b"contents"})
         self.events = []
+        self.backend = Backend()
+        self.grant = self.backend.create_instance(
+            None,
+            template_code=SHARE_GRANT_TEMPLATE,
+            name="Recipient",
+            json_addl={
+                "status": "active",
+                "policy_revision": 1,
+                "expires_at": None,
+                "recipient_type": "email",
+                "recipient": ACTOR.email,
+            },
+        )
+        self.grant.euid = "recipient-grant-fixture"
         self.revoked = False
         self.revision = 1
         self.location_revision = 1
@@ -110,6 +126,24 @@ class Service:
             ],
         }
 
+    def _canonical_share(self, session, identifier, *, lock):
+        assert lock
+        resolved = self.resolve_share_identifier(identifier)
+        return SimpleNamespace(euid=resolved["share_euid"], json_addl=resolved)
+
+    def _require_recipient(self, session, share):
+        assert principal().subject == ACTOR.subject
+        self.resolve_share_identifier(share.euid)
+
+    def _share_members(self, session, share):
+        return [SimpleNamespace(euid=item["artifact_euid"]) for item in share.json_addl["members"]]
+
+    def _share_grants(self, session, share):
+        return [self.grant]
+
+    def _event(self, session, share, **event):
+        self.append_share_event(share.euid, **event)
+
     def resolve_share_identifier(self, identifier):
         if self.revoked:
             raise HTTPException(403, "Share revoked")
@@ -135,7 +169,8 @@ class Service:
         return {
             "share_euid": share,
             "target_euid": target,
-            "grant_euid": "recipient-grant-fixture",
+            "grant_euid": self.grant.euid,
+            "eligible_grants": [self.grant.euid],
             "bucket": member["bucket"],
             "key": key,
             "version_id": None,
@@ -260,6 +295,8 @@ def test_alias_get_head_range_condition_and_audit(delivery):
     client, service, app = delivery
     response = client.get("/fetch/friendly-fixture/file.txt", headers={"Range": "bytes=1-3"})
     assert response.status_code == 206 and response.content == b"ont"
+    assert response.headers["X-Dewey-Resume"] == service.backend.rows[-1].euid
+    assert service.backend.rows[-1].json_addl["state"] == "partial"
     assert response.headers["content-range"] == "bytes 1-3/8"
     assert response.headers["cache-control"] == "no-store"
     assert "attachment" in response.headers["content-disposition"]
@@ -426,7 +463,14 @@ def test_tar_rejects_colliding_or_ambiguous_paths_before_stream(paths):
     try:
         with pytest.raises(HTTPException):
             for path in paths:
-                inventory.append({"path": path, "size": 0, "last_modified": None})
+                inventory.append(
+                    {
+                        "path": path,
+                        "size": 0,
+                        "last_modified": None,
+                        "receipt": {"eligible_grants": ["reader"], "bucket": "files"},
+                    }
+                )
     finally:
         inventory.close()
     assert inventory.closed

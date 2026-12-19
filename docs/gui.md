@@ -1,6 +1,6 @@
 # Dewey GUI Guide
 
-This guide describes release 12.0.8. Main navigation is **Library**, **S3 Browser**, **Sets**, **Sharing** and **Literature**. Writable principals see **Add**; administrators see **Admin**. The day deployment uses shared Login. Management remains on approved-network ingress; outside recipients use the configured fetch, authentication and isolated content surfaces.
+For S3 file version controls and protection requests, see [Storage and revision operations](storage-revisions.md). Main navigation is **Library**, **S3 Browser**, **Sets**, **Sharing** and **Literature**. Writable principals see **Add**; administrators see **Admin**. The day deployment uses shared Login. Management remains on approved-network ingress; outside recipients use the configured fetch, authentication and isolated content surfaces.
 
 ## Roles And Record Capabilities
 
@@ -18,19 +18,21 @@ A share manager is the creator/owner or an authorized administrator. A recipient
 | Add | `/add`, `/artifacts` | Register an object, prefix, URL reference or set; use supported upload controls |
 | S3 Browser | `/storage` | Browse configured locations and register selected storage references |
 
-Prefix registration records a prefix identity without enumerating every child. Metadata visibility does not itself grant download permission. Archiving a registration, removing a member or revoking a share does not delete S3 bytes. The earlier `/artifacts/euid/<euid>` entry opens the same Record page. Retained screenshots describe the older interface: [dashboard](assets/dashboard.png), [artifact intake](assets/artifacts-workflow.png), [literature](assets/literature-search-save.png), and [search](assets/unified-search-results.png). They are historical references; the current Library/Add layout is described here.
+Prefix registration records a prefix identity without enumerating every child. Metadata visibility does not itself grant download permission. Archiving a registration, removing a member or revoking a share does not delete S3 bytes. The earlier `/artifacts/euid/<euid>` entry opens the same Record page. These examples use an offline test account and empty synthetic API responses. They show the [Library](assets/dashboard.png), [Add form](assets/artifacts-workflow.png), [Literature search](assets/literature-search-save.png) and [filtered Library](assets/unified-search-results.png). The examples demonstrate navigation only.
 
 ## Create And Edit A Share
 
 Open a registered Object, Prefix or Set and choose **Share**. Review:
 
 - Name and purpose.
-- **Named recipients** or **Public with registration**; both require verified-email sign-in and prohibit anonymous access.
-- A finite deadline or explicit indefinite expiry; new shares default to 30 days.
+- **Named recipients** can include external users. **Verified staff on the trusted network** requires a verified address in the configured staff domain and trusted ingress.
+- Choose a deadline. External, public and subdomain audiences default to 14 days with a 365-day maximum. Only a verified original creator from an exact domain in `share.internal_domains` sharing exclusively with exact internal recipients or exact internal domains can use indefinite access. Such shares default to no expiry.
 - **File downloads** or **WWW report**, with an HTML entrypoint and bundle root for WWW.
 - Share-wide include/exclude patterns and explicit email/domain grants, including optional target/path restrictions and grant deadlines.
 
 An intended internal or external email may have a pending grant before registration. Grant creation does not manufacture a verified identity. Domain grants are deliberate predicates, not organization enrollment. Prefix shares include future matching descendants. Patterns are case-sensitive; `*` stays within a segment, `**` crosses segments, and exclusions win.
+
+**Personal download links.** In the artifact search results, select files, supply the access duration in hours and choose **Generate Links**. On an artifact set, choose the set, specify the duration in days and choose **Create download link**. The current verified account receives access. Use **Sharing** to invite another person. The direct **Download** action opens the authenticated gateway using the current policy revision and activation generation. After a policy change or revival, reopen the share to get a fresh access package. A copied URL alone grants no access.
 
 The selection preview is bounded. An incomplete preview is not a complete inventory. Use **Sharing** (`/shares`) to reopen a managed share. Editing can replace recipients, deadlines, targets and filters while retaining its EUID. The client submits the reviewed `policy_revision`; a conflict requires reloading and reviewing current state. Expired/revoked shares cannot be reactivated by editing. Revoke a share to remove all access rather than publishing an empty active share.
 
@@ -44,7 +46,7 @@ Alias controls claim a global lowercase ASCII slug of 3–63 letters, digits and
 
 ## Recipient Downloads And WWW Reports
 
-An unauthenticated browser follows Login and returns to the exact shared path. An authenticated person without a current grant receives a denial. Public with registration admits any current verified registered identity without making other records visible.
+An unauthenticated browser follows Login and returns to the exact shared path. An authenticated person without a current grant receives a denial. Registered access is limited to verified staff on the trusted network.
 
 The file page offers individual files, a paginated manifest and **Download all as TAR**. A page states whether more pages follow. TAR is uncompressed and starts only after complete inventory; an interrupted archive restarts. The CLI supports conditional per-file resume and partial-failure receipts. Raw S3 presign issuance is not a managed-share option.
 
@@ -72,6 +74,10 @@ Literature (`/literature`) retains PubMed search and saved-reference workflows. 
 
 Configured deployments mount the pinned TapDB operator UI under `/tapdb`, with native object/query/DAG pages and Dewey administrator authentication. DAG v2 is at `/api/dag/v2/*` with `/api/dag/manifest`; configured dedicated DAG-reader credentials may use supported API reads. `/graph` embeds the native graph. These are management capabilities, not public recipient routes.
 
-## Evidence Boundary
+## S3 Browser Metadata And Local View Controls
 
-This guide documents source behavior. The [release ledger](plans/20261026T010947Z_dewey_12_sharing_release_ledger.md) separates software checks, deployed provenance, actual browser/client acceptance and user acceptance. Internal signup is confirmed; internal application admission/scoped access and final user acceptance remain unverified. The release objective is not declared complete here.
+The S3 Browser displays object size, S3 last-modified time in UTC, storage class and ETag from the existing listing response. No extra S3 requests are made for these columns. S3 modification time is separate from filesystem creation/modification time; an ETag is not necessarily an MD5 checksum. Folder rows are prefixes. A parenthesized date is the timestamp of that exact zero-byte directory marker, only when returned in the same listing page; otherwise the date is Unknown. It never represents the latest descendant or a recursive scan.
+
+Click a column heading to sort ascending or descending across loaded rows. Filter names locally, export the currently loaded and filtered view as quoted TSV, or copy the exact S3 URI using its row icon. Load more explicitly fetches another page and retains the filter and sort; export does not fetch additional pages. A partial listing is not a full inventory. Upload permits new keys only: the backend rejects replacement and S3 completion uses a create-only condition. Deletion is prohibited for every user, including administrators.
+
+The shared registry and console skins adapt navigation, forms, dialogs and grids to narrow screens. The S3 table fits the content width on desktop and becomes labeled stacked rows on mobile; its sort buttons and every metadata value remain available. Other wide data tables scroll inside their own panel rather than widening the page.

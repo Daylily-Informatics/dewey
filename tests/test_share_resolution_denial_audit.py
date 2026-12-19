@@ -27,7 +27,7 @@ def native_resolution(monkeypatch):
     h.backend.observability = None
     h.session.get_bind = lambda: None
     monkeypatch.setattr("dewey_service.tapdb_backend.get_db", lambda path: connection)
-    monkeypatch.setattr("dewey_service.performance.instrument_engine", lambda engine: None)
+    monkeypatch.setattr("dewey_service.tapdb_backend.instrument_engine", lambda engine: None)
     h.backend.session_scope = MethodType(TapDBBackend.session_scope, h.backend)
     with actor():
         with h.backend.session_scope(commit=True) as session:

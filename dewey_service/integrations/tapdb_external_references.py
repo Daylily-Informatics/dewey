@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import batched
 from typing import Any
 from uuid import UUID
 
@@ -12,9 +13,11 @@ from daylily_tapdb import generic_instance, generic_instance_lineage
 from daylily_tapdb.external_references import (
     ExternalIdentifierTarget,
     ExternalLinkSpec,
+    ExternalLinkWrite,
     ExternalReferenceService,
     TapDBObjectTarget,
 )
+from sqlalchemy import tuple_
 
 ASSERTION_AUTHORITY = "dewey.external_object_relation"
 EXPLICIT_TARGET_TYPES = {
@@ -33,10 +36,31 @@ EXPLICIT_TARGET_TYPES = {
     ("atlas", "patient"): {"kind": "tapdb_object"},
     ("bloom", "sequencer"): {"kind": "tapdb_object"},
     ("bloom", "sequencing_run"): {"kind": "tapdb_object"},
+    ("bloom", "seq_data_xfer"): {"kind": "tapdb_object"},
+    **{
+        ("bloom", kind): {"kind": "tapdb_object"}
+        for kind in (
+            "specimen",
+            "sample",
+            "library",
+            "sequencing_pool",
+            "reagent",
+            "tube",
+            "well",
+            "plate",
+            "rack_slot",
+            "rack",
+            "flowcell",
+            "workset",
+            "qc_result",
+            "lab_action_receipt",
+        )
+    },
     ("ursa", "analysis"): {"kind": "tapdb_object"},
     ("ursa", "analysis_job"): {"kind": "tapdb_object"},
     ("ursa", "analysis_execution"): {"kind": "tapdb_object"},
     ("ursa", "analysis_unit"): {"kind": "tapdb_object"},
+    ("ursa", "compute_cluster"): {"kind": "tapdb_object"},
     ("dyec", "dayoa_analysis_directory"): {"kind": "non_federated"},
     ("ursa", "run_directory_analysis_trigger"): {"kind": "non_federated"},
     ("pubmed", "pmid"): {
@@ -65,13 +89,55 @@ EXPLICIT_TARGET_TYPES = {
 OWNER_KIND_COORDINATES = {
     ("atlas", "patient"): frozenset({("subjects", "subject-ref", "generic", "1.0")}),
     ("bloom", "sequencer"): frozenset(
-        ("equipment", "sequencers", subtype, "1.0")
-        for subtype in ("miseq-y", "novaseq-6000", "ont-minion")
+        ("equipment", "sequencer", subtype, "2.1") for subtype in ("ilmn", "ont", "ultima")
     ),
     ("bloom", "sequencing_run"): frozenset(
-        ("data", "sequencing_run", subtype, "1.0")
-        for subtype in ("illumina", "ont", "ultima", "pacbio", "completegenomics")
+        ("data", "sequencing-run", subtype, "2.1") for subtype in ("ilmn", "ont", "ultima")
     ),
+    ("bloom", "seq_data_xfer"): frozenset({("data", "seq-data-xfer", "owy", "1.0")}),
+    ("bloom", "specimen"): frozenset(
+        {
+            *(
+                ("material", "specimen", subtype, "2.1")
+                for subtype in ("blood", "saliva", "buccal")
+            ),
+            ("material", "sample", "gdna", "2.1"),
+        }
+    ),
+    ("bloom", "sample"): frozenset({("material", "sample", "gdna", "2.1")}),
+    ("bloom", "library"): frozenset(
+        ("material", "library", subtype, "2.1") for subtype in ("ilmn", "ont")
+    ),
+    ("bloom", "sequencing_pool"): frozenset(
+        ("material", "pool", subtype, "2.1") for subtype in ("ilmn-library", "ont-library")
+    ),
+    ("bloom", "reagent"): frozenset(
+        ("material", "reagent", subtype, "2.1") for subtype in ("ilmn-dual-index", "ont-barcode")
+    ),
+    ("bloom", "tube"): frozenset(
+        ("container", "tube", subtype, "2.1")
+        for subtype in ("generic", "mawi-isd-t-250-iswab-dna-collection-tube-buccal")
+    ),
+    ("bloom", "well"): frozenset({("container", "well", "fixed-plate-well", "2.1")}),
+    ("bloom", "plate"): frozenset({("container", "plate", "fixed-plate-96", "2.1")}),
+    ("bloom", "rack_slot"): frozenset(
+        ("container", "rack-slot", subtype, "2.1")
+        for subtype in ("single-occupant-rack-slot", "multiple-occupant-rack-slot")
+    ),
+    ("bloom", "rack"): frozenset(
+        ("container", "rack", subtype, "2.1") for subtype in ("assigned-rack-96", "unassigned-rack")
+    ),
+    ("bloom", "flowcell"): frozenset(
+        ("container", "flowcell", subtype, "2.1") for subtype in ("ilmn", "ont", "ultima")
+    ),
+    ("bloom", "workset"): frozenset(
+        ("subject", "workset", subtype, "2.1")
+        for subtype in ("accession", "extraction", "library-preparation", "sequencing")
+    ),
+    ("bloom", "qc_result"): frozenset(
+        ("data", "qc", subtype, "2.1") for subtype in ("dna-quantification", "library-qc")
+    ),
+    ("bloom", "lab_action_receipt"): frozenset({("data", "operation", "lab-action", "2.1")}),
     ("ursa", "analysis"): frozenset(
         {
             ("analysis", "run-linked", "generic", "1.0"),
@@ -81,6 +147,7 @@ OWNER_KIND_COORDINATES = {
     ("ursa", "analysis_job"): frozenset({("analysis", "submission-request", "generic", "1.0")}),
     ("ursa", "analysis_execution"): frozenset({("analysis", "execution", "generic", "2.0")}),
     ("ursa", "analysis_unit"): frozenset({("analysis", "unit", "generic", "1.0")}),
+    ("ursa", "compute_cluster"): frozenset({("compute", "cluster", "generic", "1.0")}),
 }
 
 
@@ -93,13 +160,21 @@ def _require(condition: bool, message: str) -> None:
         raise DeweyExternalReferenceError(message)
 
 
-def owner_business_kind(service_id: str, owner: dict[str, Any]) -> str:
+def owner_business_kind(
+    service_id: str, owner: dict[str, Any], *, expected_kind: str | None = None
+) -> str:
     """Classify only reviewed owner-issued native template coordinates."""
     coordinates = tuple(owner.get(field) for field in ("category", "type", "subtype", "version"))
     _require(
         all(isinstance(value, str) and value for value in coordinates),
         f"Native {service_id} owner template coordinates are missing or invalid",
     )
+    if expected_kind is not None:
+        _require(
+            coordinates in OWNER_KIND_COORDINATES.get((service_id, expected_kind), frozenset()),
+            f"Native {service_id} owner template does not support declared kind {expected_kind}",
+        )
+        return expected_kind
     matches = [
         kind
         for (service, kind), allowed in OWNER_KIND_COORDINATES.items()
@@ -107,7 +182,7 @@ def owner_business_kind(service_id: str, owner: dict[str, Any]) -> str:
     ]
     _require(
         len(matches) == 1,
-        f"No unique reviewed {service_id} business kind for native owner template {coordinates}",
+        f"Native {service_id} template {coordinates} requires an explicit supported business kind",
     )
     return matches[0]
 
@@ -136,6 +211,30 @@ class NonFederatedOutcome:
     status: str = "non_federated"
     reference: None = None
     lineage: None = None
+
+
+def owner_version(declarations: dict[str, str], euid: str) -> str:
+    """A wire identity must name its owning codec, even for historical identifiers."""
+    if not isinstance(declarations, dict) or not isinstance(declarations.get(euid), str):
+        raise DeweyExternalReferenceError("Missing owner EUID specification for linked object")
+    return declarations[euid]
+
+
+def owner_tenant(declarations: dict[str, str | None], euid: str) -> UUID | None:
+    """Omission is an error. Only the owner may declare a target global."""
+    if not isinstance(declarations, dict) or euid not in declarations:
+        raise DeweyExternalReferenceError("Missing owner tenant for linked object")
+    raw = declarations[euid]
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        try:
+            tenant = UUID(raw)
+        except ValueError as exc:
+            raise DeweyExternalReferenceError("Invalid owner tenant for linked object") from exc
+        if tenant.int and str(tenant) == raw:
+            return tenant
+    raise DeweyExternalReferenceError("Invalid owner tenant for linked object")
 
 
 def build_external_target(payload: dict[str, Any]):
@@ -171,14 +270,20 @@ def build_external_target(payload: dict[str, Any]):
         return NonFederatedTarget(system, kind, value)
     if descriptor.get("kind") == "tapdb_object":
         _require(
-            set(descriptor) <= {"kind", "target_tenant_id"},
+            set(descriptor) <= {"kind", "target_tenant_id", "target_euid_spec_version"},
             "Unexpected TapDB target descriptor fields",
+        )
+        version = descriptor.get("target_euid_spec_version")
+        _require(
+            isinstance(version, str) and bool(version),
+            "TapDB reference requires target_euid_spec_version",
         )
         tenant = descriptor.get("target_tenant_id")
         _require(tenant is None or isinstance(tenant, str), "Target tenant must be a UUID string")
         return TapDBObjectTarget(
             target_service_id=system,
             target_object_euid=value,
+            target_euid_spec_version=version,
             target_tenant_id=UUID(tenant) if tenant is not None else None,
             target_object_kind=kind,
         )
@@ -373,29 +478,31 @@ def attach_external_relation(session, relation):
     return attach_observed_reference(session, endpoints.source, spec)
 
 
-def attach_analysis_result_owner_reference(
-    session,
+def analysis_result_owner_spec(
     *,
     source,
     owner_system: str,
     owner_object_type: str,
     owner_object_euid: str,
+    owner_euid_spec_version: str,
+    owner_tenant_id: UUID | None,
     relationship_type: str,
     assertion_provenance: str,
 ):
-    """Attach one explicit owner-issued target inside the caller's transaction."""
-    locked_source = lock_external_relation_source(session, source)
-    asserted_at = locked_source.created_dt
+    """Build the exact native assertion from its persisted source."""
+    asserted_at = source.created_dt
     _require(
         isinstance(asserted_at, datetime)
         and asserted_at.tzinfo is not None
         and asserted_at.utcoffset() is not None,
         "Analysis-result owner assertion requires a timezone-aware source creation time",
     )
-    spec = ExternalLinkSpec(
+    return ExternalLinkSpec(
         target=TapDBObjectTarget(
             target_service_id=owner_system,
             target_object_euid=owner_object_euid,
+            target_euid_spec_version=owner_euid_spec_version,
+            target_tenant_id=owner_tenant_id,
             target_object_kind=owner_object_type,
         ),
         relationship_type=relationship_type,
@@ -403,4 +510,47 @@ def attach_analysis_result_owner_reference(
         asserted_at=asserted_at,
         assertion_provenance=assertion_provenance,
     )
-    return attach_observed_reference(session, locked_source, spec)
+
+
+def attach_analysis_result_owner_references(session, assertions):
+    """Observe source and edge revisions together, then let TapDB own each typed attachment."""
+    if not assertions:
+        return
+    lineage = generic_instance_lineage
+    requested = {
+        (source.uid, spec.relationship_type, spec.target.identity_key)
+        for source, spec in assertions
+    }
+    observations = {}
+    for batch in batched(requested, 500):
+        existing = (
+            session.query(lineage, generic_instance.identity_key)
+            .select_from(lineage)
+            .join(generic_instance, generic_instance.uid == lineage.child_instance_uid)
+            .filter(
+                generic_instance.category == "reference",
+                tuple_(
+                    lineage.parent_instance_uid,
+                    lineage.relationship_type,
+                    generic_instance.identity_key,
+                ).in_(batch),
+            )
+        )
+        for edge, target_key in existing:
+            key = (edge.parent_instance_uid, edge.relationship_type, target_key)
+            _require(key not in observations, "Ambiguous native analysis-result lineage history")
+            observations[key] = edge
+    writes = []
+    for source, spec in assertions:
+        observed = observations.get((source.uid, spec.relationship_type, spec.target.identity_key))
+        writes.append(
+            ExternalLinkWrite(
+                source,
+                spec,
+                expected_source_revision=source.record_revision,
+                expected_lineage_revision=observed.record_revision
+                if observed is not None
+                else None,
+            )
+        )
+    ExternalReferenceService(session).attach_many(writes)

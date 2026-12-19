@@ -6,10 +6,16 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from daylily_tapdb.euid import binding_spec_version
 from fastapi import HTTPException
 
-from dewey_service.registry_access import principal, require_record
+from dewey_service.registry_access import is_staff_email, principal, require_record
 from dewey_service.services.base import DeweyNotFoundError
+from dewey_service.services.share_expiry import (
+    ShareExpiryMixin,
+    lifetime_policy,
+    normalize_lifetime,
+)
 from dewey_service.services.share_policy import UNSET
 from dewey_service.services.share_rebind import ShareRebindMixin
 from dewey_service.services.share_reports import ShareReportMixin
@@ -35,6 +41,7 @@ _GRANT_POLICY_FIELDS = (
     "exclude_patterns",
     "expires_at",
     "recipient_status",
+    "max_accesses",
 )
 
 
@@ -45,9 +52,6 @@ def _grant_policy_payload(data):
 
 def _clean_list(values: list[Any] | tuple[Any, ...] | set[Any] | None) -> list[str]:
     return [str(item or "").strip() for item in (values or []) if str(item or "").strip()]
-
-
-from dewey_service.services.share_expiry import ShareExpiryMixin, lifetime_policy, normalize_lifetime
 
 
 class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin, ShareReportMixin):
@@ -81,6 +85,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
         artifact_instance,
         *,
         expected_kind: str | None = None,
+        bundle_policy: dict | None = None,
     ) -> dict[str, Any]:
         payload = normalize_instance_payload(artifact_instance)
         storage_kind = str(payload.get("storage_kind") or "object").strip().lower()
@@ -95,7 +100,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
         if not bucket or not key and storage_kind != "prefix":
             raise ValueError("share target artifact is missing bucket/key")
         target_kind = "artifact_prefix" if storage_kind == "prefix" else "artifact_object"
-        return {
+        member = {
             "target_kind": target_kind,
             "artifact_euid": artifact_instance.euid,
             "bucket": bucket,
@@ -109,6 +114,49 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             "size": payload.get("size"),
             "location_revision": int(payload.get("location_revision", 1)),
         }
+
+        mode = (bundle_policy or {}).get("read_mode")
+        if mode == "locked":
+            from dewey_service.file_versions import versioned
+
+            if not versioned(payload):
+                raise HTTPException(409, "A locked member has no pinned version")
+        commercial = (bundle_policy or {}).get("atlas_commercial_release")
+        if commercial:
+            from dewey_service.atlas_commercial_delivery import revision
+
+            if commercial["files"].get(artifact_instance.euid) != revision(member) or (
+                "version_ids" in commercial
+                and (
+                    artifact_instance.euid not in commercial["version_ids"]
+                    or commercial["version_ids"][artifact_instance.euid]
+                    != payload.get("version_id")
+                )
+            ):
+                raise HTTPException(
+                    409, "The file revision differs from the authorized Atlas release"
+                )
+        if mode in {"follow", "warn"}:
+            # Match the authorized registration before selecting the current object.
+            member["version_id"] = None
+        snapshot = (bundle_policy or {}).get("report_bundles", {}).get(artifact_instance.euid)
+        if snapshot is not None:
+            from dewey_service.multiqc_bundle import saved_bundle
+
+            bundle = saved_bundle({"key": payload["key"], "report_bundle": snapshot})
+            member["filename"] = bundle["entrypoint"]
+            if bundle["mode"] == "bundle":
+                # Preserve the policy-selected HTML version before expanding the
+                # member into a prefix. Its sidecars have separate S3 versions.
+                report_version = member["version_id"]
+                member.update(
+                    target_kind="artifact_prefix",
+                    key=bundle["root_key"],
+                    version_id=None,
+                    report_bundle=bundle,
+                    report_version_id=report_version,
+                )
+        return member
 
     def _expand_share_targets(
         self,
@@ -335,17 +383,45 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             raise HTTPException(503, "Share requires explicit canonical upgrade")
         return share
 
-    def _write_grants(self, session, share, grants, members, revision):
+    def _write_grants(self, session, share, grants, members, revision, predecessors=()):
         from dewey_service.services.share_policy import GRANT_TEMPLATE
 
         targets = {member.euid: member for member in members}
+        previous = {g.euid: g for g in predecessors}
         for data in grants:
+            old = None
+            if data.get("grant_euid"):
+                old = previous.pop(data["grant_euid"], None)
+                if old is None:
+                    raise ValueError("The grant being edited is not current")
+            else:
+                matches = [
+                    g
+                    for g in previous.values()
+                    if (g.json_addl["recipient_type"], g.json_addl["recipient"])
+                    == (data["recipient_type"], data["recipient"])
+                ]
+                if len(matches) > 1:
+                    raise ValueError("Supply grant_euid to edit overlapping recipient grants")
+                if matches:
+                    old = previous.pop(matches[0].euid)
+            if old is not None and (
+                old.json_addl["recipient_type"],
+                old.json_addl["recipient"],
+            ) != (data["recipient_type"], data["recipient"]):
+                raise ValueError("Remove and add a grant to change its recipient")
+            used = old.json_addl.get("accesses_used", 0) if old is not None else 0
+            limit = data.get(
+                "max_accesses", old.json_addl.get("max_accesses") if old is not None else None
+            )
             grant = self.backend.create_instance(
                 session,
                 template_code=GRANT_TEMPLATE,
                 name="Share recipient grant",
                 json_addl={
                     **_grant_policy_payload(data),
+                    "max_accesses": limit,
+                    "accesses_used": used,
                     "status": "active",
                     "policy_revision": revision,
                     "created_at": utc_now_iso(),
@@ -354,6 +430,10 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             self.backend.create_lineage(
                 session, parent=share, child=grant, relationship_type="share_grant"
             )
+            if old is not None:
+                self.backend.create_lineage(
+                    session, parent=old, child=grant, relationship_type="grant_revision"
+                )
             for euid in data["target_euids"]:
                 self.backend.create_lineage(
                     session,
@@ -384,7 +464,12 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             "version_id",
             "etag",
             "method",
+            "read_mode",
+            "change_status",
             "server_bytes_sent",
+            "bucket",
+            "origin_operations",
+            "origin_request_counts",
             "response_completion_observed",
             "download_completion_observed",
             "inline_report",
@@ -405,8 +490,12 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             "format",
             "inventory_complete",
             "method",
-            "previous_status", "previous_expires_at", "previous_policy_revision",
-            "reauthorized_grant_euids", "retired_aliases", "activation_generation",
+            "previous_status",
+            "previous_expires_at",
+            "previous_policy_revision",
+            "reauthorized_grant_euids",
+            "retired_aliases",
+            "activation_generation",
         }
         clean = {k: v for k, v in (details or {}).items() if k in allowed}
         from dewey_service.registry_access import maintenance_mode
@@ -448,6 +537,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 "details": clean,
                 "request_id": request_id,
                 "trusted_tailnet": trusted_tailnet,
+                "trusted_atlas_workload": context.get("trusted_atlas_workload") is True,
                 "managed_origin": managed_origin,
                 "policy_revision": revision,
             },
@@ -459,11 +549,13 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             from dewey_service.registry_access import TOKEN_TEMPLATE
 
             token = self.backend.find_by_euid(
-                session, template_code=TOKEN_TEMPLATE, euid=principal().token_euid)
+                session, template_code=TOKEN_TEMPLATE, euid=principal().token_euid
+            )
             if token is None:
                 raise HTTPException(401, "Token record unavailable")
             self.backend.create_lineage(
-                session, parent=token, child=row, relationship_type="token_share_event")
+                session, parent=token, child=row, relationship_type="token_share_event"
+            )
         if grant is not None:
             self.backend.create_lineage(
                 session, parent=grant, child=row, relationship_type="grant_event"
@@ -473,6 +565,52 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 session, parent=target, child=row, relationship_type="share_target_event"
             )
         return row.euid
+
+    def record_share_signin_failure(self, destination):
+        """Record only a validated broker attempt for one exact, already issued share."""
+        import re
+        from urllib.parse import urlsplit
+
+        from dewey_service.audit import authenticated_user_email_context
+        from dewey_service.registry_access import Principal, principal_context
+        from dewey_service.share_context import current_share_audit_context
+        from dewey_service.share_routing import public_recipient_route
+
+        origin = current_share_audit_context()
+        path = urlsplit(destination).path
+        if not public_recipient_route("GET", path):
+            return
+        match = re.fullmatch(
+            r"/(?:fetch|shares|api/v2/recipient/shares)/([A-Za-z0-9_-]{1,128})(?:/.*)?",
+            path,
+        )
+        if not (
+            match
+            and origin.get("managed_origin")
+            and (origin.get("trusted_tailnet") or origin.get("public_recipient"))
+        ):
+            return
+        # This internal authentication event has no verified buyer. Do not record
+        # a previous session's actor, the return path, credentials or claims.
+        issuer = Principal(subject="dewey:recipient-sign-in", service=True)
+        with (
+            principal_context(issuer),
+            authenticated_user_email_context(None),
+            self.backend.session_scope(commit=True) as session,
+        ):
+            share = self._share_query(session).filter_by(euid=match[1]).one_or_none()
+            if share is None:
+                alias = self._find_share_alias(session, match[1])
+                if alias is None or normalize_instance_payload(alias).get("status") != "active":
+                    return
+                links = self._share_related(
+                    session, alias, relationship="share_alias_target", kind="share"
+                )
+                if len(links) != 1:
+                    return
+                share = links[0]
+            if normalize_instance_payload(share).get("schema_version") == 3:
+                self._event(session, share, event_type="recipient_signin_failed", decision="deny")
 
     def append_share_event(
         self, share_euid, *, event_type, decision, grant_euid=None, target_euid=None, details=None
@@ -504,6 +642,14 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             )
 
     def _protected_share_path(self, session, bucket, key, *, action):
+        from dewey_service import atlas_session_records
+        from dewey_service.atlas_manifests import reserved
+
+        if atlas_session_records.reserved(self, bucket, key):
+            raise HTTPException(403, "Atlas session records cannot be shared")
+        if reserved(self, bucket, key):
+            raise HTTPException(403, "Bulk manifest originals require direct staff access")
+
         from daylily_tapdb import generic_instance
         from sqlalchemy import and_, func, literal, or_
 
@@ -551,7 +697,9 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 if not allowed:
                     raise HTTPException(403, "A registered ancestor restricts this path")
 
-    def _evaluate_share(self, session, share, target_euid, relative_key, action):
+    def _evaluate_share(
+        self, session, share, target_euid, relative_key, action, *, collect_grants=None
+    ):
         from dewey_service.services.share_policy import expiry, recipient_matches, selected
 
         self._require_recipient(session, share)
@@ -564,6 +712,9 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             or expiry(data["expires_at"]) <= now
         ):
             raise HTTPException(410, "Share is inactive or expired")
+        commercial = data.get("atlas_commercial_release")
+        if commercial and actor.email.casefold() != commercial["recipient"].casefold():
+            raise HTTPException(403, "This Atlas release belongs to a different recipient")
         if not actor.email or actor.service or actor.email.lower() in data["denied_emails"]:
             raise HTTPException(403, "Share access denied")
         mode = "presigned" if action == "presign" else "gateway"
@@ -576,7 +727,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
         )
         if target is None or target.bstatus == "archived":
             raise HTTPException(403, "Target is not a current available share member")
-        member = self._artifact_member_from_instance(target)
+        member = self._artifact_member_from_instance(target, bundle_policy=data)
         if member["target_kind"] == "artifact_object":
             if relative_key:
                 raise ValueError("An object target does not accept relative_key")
@@ -585,6 +736,10 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             if not isinstance(relative_key, str) or "\x00" in relative_key:
                 raise ValueError("relative_key must be a literal root-relative S3 key")
             path, key = relative_key, member["key"] + relative_key
+        if member.get("report_bundle") and not selected(
+            path, member["report_bundle"]["include_patterns"], []
+        ):
+            raise HTTPException(403, "Path is outside this report bundle")
         if not selected(path, data["include_patterns"], data["exclude_patterns"]):
             raise HTTPException(403, "Path is excluded from this share")
         candidates = []
@@ -604,11 +759,43 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 candidates.append((expiry(rule["expires_at"]), grant))
         if not candidates:
             raise HTTPException(403, "No current recipient grant permits this path")
-        deadline, grant = max(candidates, key=lambda pair: pair[0])
+
+        def priority(pair):
+            deadline, candidate = pair
+            rule = candidate.json_addl
+            available = (
+                rule.get("max_accesses") is None
+                or rule.get("accesses_used", 0) < rule["max_accesses"]
+            )
+            return available, deadline, candidate.euid
+
+        candidates.sort(key=priority, reverse=True)
+        if collect_grants is not None:
+            collect_grants.extend(candidate.euid for _, candidate in candidates)
+        deadline, grant = candidates[0]
+        bundle = member.get("report_bundle")
+        is_entrypoint = bundle is not None and path == bundle["entrypoint"]
+        response_policy = {}
+        if data.get("read_mode"):
+            response_policy["read_mode"] = data["read_mode"]
+            if data["read_mode"] == "warn":
+                # A sidecar has no individual baseline. Comparing its version
+                # with the HTML report would falsely indicate a changed file.
+                original = normalize_instance_payload(target) if not bundle or is_entrypoint else {}
+                response_policy["registration_baseline"] = {
+                    field: original.get(field)
+                    for field in ("storage_kind", "storage_backend", "version_id")
+                }
+                response_policy["registration_baseline"]["registration_evidence"] = original.get(
+                    "registration_evidence", {}
+                )
         return {
+            **response_policy,
             "bucket": member["bucket"],
             "key": key,
-            "version_id": member.get("version_id"),
+            "version_id": (
+                member.get("report_version_id") if is_entrypoint else member.get("version_id")
+            ),
             "share_euid": share.euid,
             "target_euid": target.euid,
             "grant_euid": grant.euid,
@@ -630,14 +817,22 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
         with self.backend.session_scope(commit=True) as session:
             share = self._canonical_share(session, share_euid)
             try:
-                result = self._evaluate_share(session, share, target_euid, relative_key, action)
+                eligible = []
+                result = self._evaluate_share(
+                    session, share, target_euid, relative_key, action, collect_grants=eligible
+                )
+                result["eligible_grants"] = eligible
             except HTTPException as exc:
                 self._event(
                     session,
                     share,
                     event_type="authorization",
                     decision="deny",
-                    details={"action": action, "reason": str(exc.detail)},
+                    details={
+                        "action": action,
+                        "reason": str(exc.detail),
+                        "status_code": exc.status_code,
+                    },
                 )
                 denied = exc
             else:
@@ -671,7 +866,9 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 if normalize_instance_payload(share).get("schema_version") != 3:
                     continue
                 for target in self._share_members(session, share):
-                    member = self._artifact_member_from_instance(target)
+                    member = self._artifact_member_from_instance(
+                        target, bundle_policy=normalize_instance_payload(share)
+                    )
                     if member["bucket"] != bucket:
                         continue
                     relative = (
@@ -715,12 +912,14 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
         idempotency_key,
         audience="recipients",
         content_mode="download",
+        read_mode=None,
         report_entrypoint=None,
         report_bundle_root="",
         grants=None,
         include_patterns=None,
         exclude_patterns=None,
         denied_emails=None,
+        commercial_release=None,
     ):
         from dewey_service.services.share_policy import normalized_policy
 
@@ -742,13 +941,21 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             "exclude_patterns": exclude_patterns,
             "denied_emails": denied_emails or [],
         }
+        if read_mode is not None:
+            source["read_mode"] = read_mode
         if grants is not None:
             source["grants"] = grants
         if delivery_modes is not None:
             source["delivery_modes"] = delivery_modes
+        release_declaration = (
+            {"atlas_commercial_delivery": commercial_release.model_dump(mode="json")}
+            if commercial_release
+            else {}
+        )
         fingerprint = self._fingerprint(
             {
                 **source,
+                **release_declaration,
                 "actor_subject": actor.subject,
                 "target_kind": target_kind,
                 "target_euid": target_euid,
@@ -761,6 +968,10 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             }
         )
         with self.backend.session_scope(commit=True) as session:
+            if commercial_release:
+                self.backend.lock_external_key(
+                    session, operation="share.create", key=idempotency_key
+                )
             replay = self._idempotency_replay(
                 session,
                 operation="share.create",
@@ -776,17 +987,44 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 # A replay reports current lifecycle state, including revocation/expiry.
                 # It cannot reactivate a share or disclose an old privileged snapshot.
                 return replay.status_code, self._canonical_response(session, share, manager=True)
+            if commercial_release:
+                from dewey_service.atlas_commercial_delivery import bind_registration
+
+                # The signed manifest identifies only individual objects. Its locked membership
+                # query has already applied metadata and share authorization to each selected row.
+                result_set, records = bind_registration(self, session, commercial_release)
+            else:
+                members = self._expand_share_targets(
+                    session, target_kind=target_kind, target_euid=target_euid, targets=targets
+                )
+                records = [
+                    self._registry_record(session, m["artifact_euid"], action="share")
+                    for m in members
+                ]
             scope = lifetime_policy(self._new_share_creator(), source)
             deadline = self._normalize_share_expiry(expires_at, policy=scope)
-            members = self._expand_share_targets(
-                session, target_kind=target_kind, target_euid=target_euid, targets=targets
-            )
-            records = [
-                self._registry_record(session, m["artifact_euid"], action="share") for m in members
-            ]
             if not records:
                 raise ValueError("Share requires selected S3 targets")
-            self._assert_share_delegation(session, records)
+            if content_mode == "www":
+                from dewey_service.multiqc_bundle import multiqc_candidate, saved_bundle
+
+                snapshots = {}
+                for record in records:
+                    payload = normalize_instance_payload(record)
+                    if multiqc_candidate(payload) or payload.get("report_bundle"):
+                        bundle = saved_bundle(payload)
+                        if bundle is None:
+                            raise ValueError(
+                                "Register or repair the complete MultiQC bundle before creating a web share"
+                            )
+                        snapshots[record.euid] = bundle
+                source["report_bundles"] = snapshots
+                if len(records) == 1 and snapshots and not source["report_entrypoint"]:
+                    source["report_entrypoint"] = snapshots[records[0].euid]["entrypoint"]
+            if commercial_release:
+                self._assert_commercial_file_delegation(session, records)
+            else:
+                self._assert_share_delegation(session, records)
             root = (
                 self._registry_record(session, target_euid, action="share")
                 if target_euid and target_kind != "mixed_set"
@@ -795,8 +1033,28 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             policy = normalized_policy(
                 source, share_expiry=deadline, member_euids=[r.euid for r in records]
             )
-            self._validate_report_selection(policy, records)
+            self._validate_report_selection(policy, records, session=session)
             grant_values = policy.pop("grants")
+            if commercial_release:
+                policy["atlas_commercial_release"] = {
+                    "recipient": commercial_release.recipient_email,
+                    "files": {f.artifact_euid: f.revision for f in commercial_release.files},
+                    "version_ids": {
+                        f.artifact_euid: f.version_id for f in commercial_release.files
+                    },
+                    "authorized_policy": commercial_release.model_dump(
+                        mode="json",
+                        include={
+                            "schema_version",
+                            "audience",
+                            "content_mode",
+                            "delivery_modes",
+                            "read_mode",
+                            "expires_at",
+                            "max_accesses",
+                        },
+                    ),
+                }
             share = self.backend.create_instance(
                 session,
                 template_code=SHARE_TEMPLATE,
@@ -827,6 +1085,10 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 self.backend.create_lineage(
                     session, parent=record, child=share, relationship_type="has_share"
                 )
+            if commercial_release:
+                from dewey_service.atlas_commercial_delivery import attach_release
+
+                attach_release(self, session, share, result_set, commercial_release)
             self._write_share_revision(
                 session, share, records, 1, policy={**policy, "expires_at": deadline}
             )
@@ -852,14 +1114,17 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
 
     def _canonical_response(self, session, share, *, manager):
         from dewey_service.services.share_policy import expiry
+
         data = normalize_instance_payload(share)
         value = {
             **self._share_response(share),
             "euid": share.euid,
             "web_path": f"/shares/{share.euid}",
+            "read_mode": data.get("read_mode"),
             "content_mode": data["content_mode"],
             "report_entrypoint": data.get("report_entrypoint"),
             "report_bundle_root": data.get("report_bundle_root", ""),
+            "report_bundles": data.get("report_bundles", {}),
             "fetch_path": f"/fetch/{share.euid}",
             "policy_revision": data["policy_revision"],
             "activation_generation": data.get("activation_generation", 0),
@@ -871,22 +1136,49 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
         if manager:
             value["notifications"] = self._share_notification_status(session, share)
             creator = self._share_creator(session, share)
-            live_grants = [normalize_instance_payload(g) for g in self._share_grants(session, share)
-                           if normalize_instance_payload(g).get("policy_revision") == data["policy_revision"]
-                           and normalize_instance_payload(g).get("status") == "active"]
+            live_grants = [
+                normalize_instance_payload(g)
+                for g in self._share_grants(session, share)
+                if normalize_instance_payload(g).get("policy_revision") == data["policy_revision"]
+                and normalize_instance_payload(g).get("status") == "active"
+            ]
             value["expiry_policy"] = lifetime_policy(creator, {**data, "grants": live_grants})
-            value["expiry_policy"]["current_expiry_compliant"] = (data["expires_at"] is not None or value["expiry_policy"]["indefinite_allowed"])
-            value["expiry_policy"]["requires_explicit_review"] = data["status"] == "active" and not value["expiry_policy"]["current_expiry_compliant"]
-            value["can_revive"] = share.bstatus != "archived" and (
-                data["status"] != "active" or expiry(data["expires_at"]) <= datetime.now(timezone.utc))
-            value["revivable_grants"] = [{**normalize_instance_payload(g), "grant_euid": g.euid,
-                "target_euids": [t.euid for t in self._grant_targets(session, g)]}
-                for g in self._revivable_grants(session, share)] if value["can_revive"] else []
+            value["expiry_policy"]["current_expiry_compliant"] = (
+                data["expires_at"] is not None or value["expiry_policy"]["indefinite_allowed"]
+            )
+            value["expiry_policy"]["requires_explicit_review"] = (
+                data["status"] == "active"
+                and not value["expiry_policy"]["current_expiry_compliant"]
+            )
+            mutable = share.bstatus != "archived" and not data.get("atlas_commercial_release")
+            active = data["status"] == "active" and expiry(data["expires_at"]) > datetime.now(
+                timezone.utc
+            )
+            value["can_edit_policy"] = mutable and active
+            value["can_revive"] = mutable and not active
+            value["revivable_grants"] = (
+                [
+                    {
+                        **normalize_instance_payload(g),
+                        "grant_euid": g.euid,
+                        "target_euids": [t.euid for t in self._grant_targets(session, g)],
+                    }
+                    for g in self._revivable_grants(session, share)
+                ]
+                if value["can_revive"]
+                else []
+            )
             value["aliases"] = self._share_aliases(session, share)
             value["denied_emails"] = data["denied_emails"]
             value["grants"] = [
                 {
                     **normalize_instance_payload(g),
+                    "accesses_used": g.json_addl.get("accesses_used", 0),
+                    "accesses_remaining": (
+                        max(0, g.json_addl["max_accesses"] - g.json_addl.get("accesses_used", 0))
+                        if g.json_addl.get("max_accesses") is not None
+                        else None
+                    ),
                     "grant_euid": g.euid,
                     "target_euids": [t.euid for t in self._grant_targets(session, g)],
                 }
@@ -894,7 +1186,8 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 if normalize_instance_payload(g).get("policy_revision") == data["policy_revision"]
             ]
             value["members"] = [
-                self._artifact_member_from_instance(t) for t in self._share_members(session, share)
+                self._artifact_member_from_instance(t, bundle_policy=data)
+                for t in self._share_members(session, share)
             ]
             value["targets"] = [
                 {
@@ -924,6 +1217,13 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
 
         data, actor = normalize_instance_payload(share), principal()
         now = datetime.now(timezone.utc)
+        from dewey_service.share_context import current_share_audit_context
+
+        if (
+            current_share_audit_context().get("public_recipient")
+            and data.get("audience") != "recipients"
+        ):
+            raise HTTPException(403, "No current recipient grant")
         if not actor.email or not getattr(actor, "email_verified", False) or actor.service:
             raise HTTPException(403, "A current verified email identity is required")
         if (
@@ -951,7 +1251,9 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 self._require_recipient(session, share)
             return self._canonical_response(session, share, manager=manager)
 
-    def _authorized_share_index_query(self, session, *, recipient_index=False, include_expired=False):
+    def _authorized_share_index_query(
+        self, session, *, recipient_index=False, include_expired=False
+    ):
         """Native recipient predicates precede search, ordering and pagination.
 
         This discovers share containers only. Every disclosed file still passes
@@ -971,8 +1273,21 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
         email = actor.email.lower()
         domain = email.rpartition("@")[2]
         suffixes = [".".join(domain.split(".")[index:]) for index in range(len(domain.split(".")))]
+        from dewey_service.share_context import current_share_audit_context
+
+        public = current_share_audit_context().get("public_recipient") is True
+        if public:
+            include_expired = False
         recipient = or_(
-            rule["recipient_type"].astext == "registered",
+            and_(
+                literal(
+                    not public
+                    and not actor.recipient_only
+                    and actor.email_verified
+                    and is_staff_email(email)
+                ),
+                rule["recipient_type"].astext == "registered",
+            ),
             and_(rule["recipient_type"].astext == "email", rule["recipient"].astext == email),
             and_(
                 rule["recipient_type"].astext == "domain",
@@ -999,20 +1314,31 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 grant.domain_code == generic_instance.domain_code,
                 rule["status"].astext == "active",
                 rule["policy_revision"].astext == data["policy_revision"].astext,
-                literal(True) if include_expired else or_(
+                literal(True)
+                if include_expired
+                else or_(
                     rule["expires_at"].astext.is_(None),
                     cast(rule["expires_at"].astext, DateTime(timezone=True)) > now,
                 ),
                 recipient,
             )
         ).correlate(generic_instance)
-        manage = literal(False) if recipient_index else (
-            literal(True) if actor.admin else owner_clause(data, actor)
+        manage = (
+            literal(False)
+            if recipient_index or public
+            else (literal(True) if actor.admin else owner_clause(data, actor))
         )
+        if not recipient_index and not public:
+            from dewey_service.qeo_source import share_target_clause
+
+            manage = or_(manage, share_target_clause(generic_instance))
         current_recipient = and_(
+            data["audience"].astext == "recipients" if public else literal(True),
             generic_instance.bstatus != "archived",
             data["status"].astext == "active",
-            literal(True) if include_expired else or_(
+            literal(True)
+            if include_expired
+            else or_(
                 data["expires_at"].astext.is_(None),
                 cast(data["expires_at"].astext, DateTime(timezone=True)) > now,
             ),
@@ -1029,13 +1355,19 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
     def list_recipient_shares(self, *, page=1, page_size=50, include_expired=False):
         """Recipient metadata only; expired visibility never authorizes content."""
         from daylily_tapdb import generic_instance
+
         from dewey_service.services.share_policy import expiry, recipient_matches
 
         self._require_sharing()
         actor = principal()
         if actor.service or not actor.email or not actor.email_verified:
             raise HTTPException(403, "A current verified recipient identity is required")
-        if type(page) is not int or page < 1 or type(page_size) is not int or not 1 <= page_size <= 100:
+        if (
+            type(page) is not int
+            or page < 1
+            or type(page_size) is not int
+            or not 1 <= page_size <= 100
+        ):
             raise ValueError("Recipient share page must be positive and page_size must be 1..100")
         if type(include_expired) is not bool:
             raise ValueError("include_expired must be a boolean")
@@ -1048,28 +1380,47 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             items = []
             for share in rows[:page_size]:
                 data = normalize_instance_payload(share)
-                grants = [g for g in self._share_grants(session, share)
-                          if normalize_instance_payload(g).get("status") == "active"
-                          and normalize_instance_payload(g).get("policy_revision") == data["policy_revision"]
-                          and recipient_matches(normalize_instance_payload(g), actor.email)]
+                grants = [
+                    g
+                    for g in self._share_grants(session, share)
+                    if normalize_instance_payload(g).get("status") == "active"
+                    and normalize_instance_payload(g).get("policy_revision")
+                    == data["policy_revision"]
+                    and recipient_matches(normalize_instance_payload(g), actor.email)
+                ]
                 # SQL filters the same verified audience before pagination. Do
                 # not disclose a container if its grant changed during this read.
                 if not grants:
                     continue
-                deadline = max(min(expiry(data["expires_at"]),
-                                   expiry(normalize_instance_payload(g)["expires_at"])) for g in grants)
-                items.append({
-                    "euid": share.euid,
-                    "name": share.name,
-                    "shared_at": min(g.created_dt for g in grants).isoformat(),
-                    "expires_at": None if deadline == expiry(None) else deadline.isoformat(),
-                    "status": "expired" if deadline <= now else "active",
-                    "web_path": f"/shares/{share.euid}",
-                })
-            return {"items": items, "has_more": len(rows) > page_size,
-                    "page": page, "page_size": page_size, "include_expired": include_expired}
+                deadline = max(
+                    min(
+                        expiry(data["expires_at"]),
+                        expiry(normalize_instance_payload(g)["expires_at"]),
+                    )
+                    for g in grants
+                )
+                items.append(
+                    {
+                        "euid": share.euid,
+                        "name": share.name,
+                        "shared_at": min(g.created_dt for g in grants).isoformat(),
+                        "expires_at": None if deadline == expiry(None) else deadline.isoformat(),
+                        "status": "expired" if deadline <= now else "active",
+                        "web_path": f"/shares/{share.euid}",
+                        "read_mode": data.get("read_mode"),
+                    }
+                )
+            return {
+                "items": items,
+                "has_more": len(rows) > page_size,
+                "page": page,
+                "page_size": page_size,
+                "include_expired": include_expired,
+            }
 
-    def list_registry_shares(self, *, page=1, page_size=25, q="", sort="created_at", include_expired=True):
+    def list_registry_shares(
+        self, *, page=1, page_size=25, q="", sort="created_at", include_expired=True
+    ):
         from daylily_tapdb import generic_instance
         from sqlalchemy import DateTime, cast, or_
 
@@ -1101,8 +1452,11 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 data = generic_instance.json_addl
                 query = query.filter(
                     data["status"].astext == "active",
-                    or_(data["expires_at"].astext.is_(None),
-                        cast(data["expires_at"].astext, DateTime(timezone=True)) > datetime.now(timezone.utc)),
+                    or_(
+                        data["expires_at"].astext.is_(None),
+                        cast(data["expires_at"].astext, DateTime(timezone=True))
+                        > datetime.now(timezone.utc),
+                    ),
                 )
             if q:
                 literal_query = (
@@ -1198,6 +1552,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
 
         self._require_sharing()
         allowed = {
+            "report_bundles",
             "name",
             "purpose",
             "grants",
@@ -1214,6 +1569,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             "targets",
             "audience",
             "content_mode",
+            "read_mode",
             "report_entrypoint",
             "report_bundle_root",
         }
@@ -1229,14 +1585,27 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             if data["status"] != "active" or expiry(data["expires_at"]) <= datetime.now(
                 timezone.utc
             ):
-                raise ValueError("Inactive shares require the explicit revive action with new expiration and recipient reauthorization")
+                raise ValueError(
+                    "Inactive shares require the explicit revive action with new expiration and recipient reauthorization"
+                )
             old_emails = self._explicit_notification_emails(
-                [normalize_instance_payload(g) for g in self._share_grants(session, share)
-                 if normalize_instance_payload(g).get("policy_revision") == data["policy_revision"]],
-                data["denied_emails"])
+                [
+                    normalize_instance_payload(g)
+                    for g in self._share_grants(session, share)
+                    if normalize_instance_payload(g).get("policy_revision")
+                    == data["policy_revision"]
+                ],
+                data["denied_emails"],
+            )
             old_members = self._share_members(session, share)
             merged = {**data, **changes}
             target_change = bool({"targets", "target_kind", "target_euid"} & changes.keys())
+            if data.get("atlas_commercial_release"):
+                raise HTTPException(
+                    409, "Use revocation or a new signed Atlas release to change this policy"
+                )
+            if data.get("read_mode") == "locked" and merged.get("read_mode") != "locked":
+                raise HTTPException(409, "Issue a separate working view to follow current content")
             if target_change:
                 if "targets" in changes and "target_kind" not in changes:
                     merged.update(target_kind="mixed_set", target_euid=None)
@@ -1275,6 +1644,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                     if not ids:
                         continue
                     value = _grant_policy_payload(rule)
+                    value["grant_euid"] = grant.euid
                     value["target_euids"] = sorted(ids)
                     grant_data.append(value)
                 merged["grants"] = grant_data
@@ -1286,26 +1656,38 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             creator = self._share_creator(session, share)
             scope = lifetime_policy(creator, merged)
             raw_deadline = changes.get("expires_at", data["expires_at"])
-            if "expires_at" not in changes and raw_deadline is None and not scope["indefinite_allowed"]:
+            if (
+                "expires_at" not in changes
+                and raw_deadline is None
+                and not scope["indefinite_allowed"]
+            ):
                 raw_deadline = UNSET
             deadline = self._normalize_share_expiry(raw_deadline, policy=scope)
             if "grants" not in changes and merged.get("grants") is not None:
                 for value in merged["grants"]:
-                    if value["expires_at"] == data["expires_at"] or expiry(value["expires_at"]) > expiry(deadline):
+                    if value["expires_at"] == data["expires_at"] or expiry(
+                        value["expires_at"]
+                    ) > expiry(deadline):
                         value["expires_at"] = deadline
             policy = normalized_policy(
                 merged, share_expiry=deadline, member_euids=[m.euid for m in members]
             )
-            self._validate_report_selection(policy, members)
+            self._validate_report_selection(policy, members, session=session)
             grants = policy.pop("grants")
             revision = data["policy_revision"] + 1
-            for grant in self._share_grants(session, share):
+            previous = [
+                g
+                for g in self._share_grants(session, share)
+                if g.json_addl.get("status") == "active"
+                and g.json_addl.get("policy_revision") == data["policy_revision"]
+            ]
+            for grant in previous:
                 if normalize_instance_payload(grant).get("status") == "active":
                     self.backend.update_instance_json(session, grant, {"status": "superseded"})
             self._write_share_revision(
                 session, share, members, revision, policy={**policy, "expires_at": deadline}
             )
-            self._write_grants(session, share, grants, members, revision)
+            self._write_grants(session, share, grants, members, revision, previous)
             for member in members:
                 self.backend.create_lineage(
                     session, parent=member, child=share, relationship_type="has_share"
@@ -1382,6 +1764,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                     remaining.append(
                         {
                             **_grant_policy_payload(rule),
+                            "grant_euid": grant.euid,
                             "target_euids": [t.euid for t in self._grant_targets(session, grant)],
                         }
                     )
@@ -1392,7 +1775,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 revision,
                 policy=normalize_instance_payload(self._share_revision(session, share))["policy"],
             )
-            self._write_grants(session, share, remaining, members, revision)
+            self._write_grants(session, share, remaining, members, revision, grants)
             self.backend.update_instance_json(session, share, {"policy_revision": revision})
             self._event(
                 session,
@@ -1489,9 +1872,18 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 .all()
             )
             more = len(rows) > limit
-            page = [{"euid": e.euid, **normalize_instance_payload(e)} for e in rows[:limit]]
+            page = [
+                {
+                    **normalize_instance_payload(e),
+                    "euid": e.euid,
+                    "euid_spec_version": binding_spec_version(e.euid_spec_version),
+                    "tenant_id": str(e.tenant_id) if e.tenant_id else None,
+                }
+                for e in rows[:limit]
+            ]
             return {
                 "share_euid": share.euid,
+                "euid_spec_version": binding_spec_version(share.euid_spec_version),
                 "items": page,
                 "continuation_token": page[-1]["euid"] if more and page else None,
                 "incomplete": more,
@@ -1587,7 +1979,9 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                     "locations": [
                         {
                             key: value
-                            for key, value in self._artifact_member_from_instance(member).items()
+                            for key, value in self._artifact_member_from_instance(
+                                member, bundle_policy=data
+                            ).items()
                             if key
                             in {"artifact_euid", "location_revision", "bucket", "key", "version_id"}
                         }
@@ -1600,7 +1994,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             items = []
             scanned = 0
             while index < len(members) and len(items) < limit and scanned < 1000:
-                member = self._artifact_member_from_instance(members[index])
+                member = self._artifact_member_from_instance(members[index], bundle_policy=data)
                 if member["target_kind"] == "artifact_object":
                     candidates = [
                         {"key": member["key"], "size": member.get("size"), "relative_key": ""}
@@ -1706,8 +2100,10 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
                 else "artifact_" + normalize_instance_payload(target)["storage_kind"]
             )
             members = self._expand_share_targets(session, target_kind=kind, target_euid=euid)
-            deadline = self._normalize_share_expiry(payload.get("expires_at", UNSET),
-                policy=lifetime_policy(self._new_share_creator(), payload))
+            deadline = self._normalize_share_expiry(
+                payload.get("expires_at", UNSET),
+                policy=lifetime_policy(self._new_share_creator(), payload),
+            )
             policy = normalized_policy(
                 payload, share_expiry=deadline, member_euids=[m["artifact_euid"] for m in members]
             )
@@ -1770,6 +2166,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
         if delivery_mode != "gateway":
             raise HTTPException(410, "Raw S3 delivery was removed; use authenticated /fetch URLs")
         from dewey_service.services.share_policy import expiry
+
         data = self.get_share(share_euid)
         if data["status"] != "active" or expiry(data["expires_at"]) <= datetime.now(timezone.utc):
             raise HTTPException(410, "Inactive shares cannot issue access packages")
@@ -1883,6 +2280,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
         denied_emails: list[str] | None = None,
         audience="recipients",
         content_mode="download",
+        read_mode=None,
         report_entrypoint=None,
         report_bundle_root="",
     ) -> tuple[int, dict[str, Any]]:
@@ -1931,6 +2329,7 @@ class SharingServiceMixin(ShareExpiryMixin, ShareRevisionMixin, ShareRebindMixin
             denied_emails=denied_emails,
             audience=audience,
             content_mode=content_mode,
+            read_mode=read_mode,
             report_entrypoint=report_entrypoint,
             report_bundle_root=report_bundle_root,
         )

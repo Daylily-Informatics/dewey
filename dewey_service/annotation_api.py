@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import hashlib
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import replace
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
 import httpx
+from daylily_tapdb.euid import binding_spec_version
 from fastapi import APIRouter, HTTPException, Request
 from itsdangerous import BadSignature
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 
+from dewey_service import atlas_session_records
 from dewey_service.artifact_ui import resolve_artifact_type
 from dewey_service.audit import authenticated_user_email_context
-from dewey_service.auth import resolve_external_broker_principal
-from dewey_service.registry_access import Principal, principal_context
+from dewey_service.auth import LoginError, project_broker_identity
+from dewey_service.recipient_identity import registered_request
+from dewey_service.registry_access import Principal, is_staff_email, principal_context
 from dewey_service.storage import StorageObjectNotFoundError, storage_authorization_context
 from dewey_service.tapdb_backend import utc_now_iso
 
@@ -44,9 +48,9 @@ class CompleteAnnotationUpload(BaseModel):
 
 
 @asynccontextmanager
-async def delegated(request, operation, resource):
+async def delegated(request, operation, resource, *, calling_service="kahlo"):
     settings = request.app.state.settings
-    token = request.headers.get("X-LSMC-Delegation")
+    token = request.headers.get("X-DAYLILY-Delegation")
     if not token or request.headers.get("authorization"):
         raise HTTPException(401, "A single human delegation credential is required")
     if (
@@ -54,43 +58,151 @@ async def delegated(request, operation, resource):
         or not settings.external_broker_handoff_exchange_url
     ):
         raise HTTPException(503, "Dewey registered broker configuration is required")
-    async with httpx.AsyncClient(
-        timeout=10, verify=settings.external_broker_ca_bundle or True
-    ) as client:
-        response = await client.post(
-            settings.external_broker_handoff_exchange_url,
-            headers={
-                "Authorization": f"Bearer {settings.external_broker_service_token}",
-                "X-LSMC-Service-ID": settings.external_broker_service_id,
-            },
-            json={
-                "delegation": {
-                    "action": "introspect",
-                    "credential": token,
-                    "operation": operation,
-                    "resource": resource,
-                }
-            },
-        )
+    protected_upload = (
+        calling_service == "atlas"
+        and operation in {"dewey.atlas-document.upload", "dewey.atlas-document.complete"}
+        and resource.startswith(atlas_session_records.OPERATION_PREFIX)
+    )
+    if protected_upload:
+        stage = ":create" if operation == "dewey.atlas-document.upload" else ":complete"
+        if not resource.endswith(stage):
+            raise HTTPException(403, "Session record operation does not match the upload stage")
+    authorization = {
+        "action": "hipaa_permission" if protected_upload else "introspect",
+        "credential": token,
+        "operation": operation,
+        "resource": resource,
+    }
+    try:
+        async with httpx.AsyncClient(
+            timeout=10, verify=settings.external_broker_ca_bundle or True
+        ) as client:
+            response = await client.post(
+                settings.external_broker_handoff_exchange_url,
+                headers={
+                    "Authorization": f"Bearer {settings.external_broker_service_token}",
+                    "X-DAYLILY-Service-ID": settings.external_broker_service_id,
+                },
+                json={"delegation": authorization},
+            )
+    except httpx.RequestError as exc:
+        raise HTTPException(503, "Login delegation service unavailable") from exc
     if response.status_code != 200:
         raise HTTPException(
             response.status_code if response.status_code in {401, 403} else 503,
             "Human delegation was rejected or is unavailable",
         )
-    claims = response.json()
-    user = resolve_external_broker_principal(claims["user"], request)
-    if claims.get("calling_service") != "kahlo" or "lsmc:internal-user" not in user.cognito_groups:
+    try:
+        claims = response.json()
+    except ValueError as exc:
+        raise HTTPException(503, "Invalid Login delegation response") from exc
+    if not isinstance(claims, dict) or not isinstance(claims.get("user"), dict):
+        raise HTTPException(503, "Invalid Login delegation response")
+    if claims.get("calling_service") != calling_service:
+        raise HTTPException(403, "Human delegation from the required service is required")
+    # Login authenticated the human for this caller, operation and resource.
+    # A delegation neither consumes nor establishes a Dewey browser session.
+    if claims["user"].get("recipient_identity") is not None:
+        raise HTTPException(403, "Recipient credentials cannot authorize a human delegation")
+    try:
+        user = project_broker_identity(claims["user"], request)
+    except LoginError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    if calling_service == "kahlo" and "daylily:internal-user" not in user.cognito_groups:
         raise HTTPException(403, "Internal human delegation from Kahlo is required")
+    if calling_service == "atlas":
+        verified = claims["user"]
+        if (
+            verified.get("email_verified") is not True
+            or verified.get("verification_state") != "verified"
+        ):
+            raise HTTPException(403, "Atlas documents require a verified canonical human")
+        if (
+            operation == "dewey.atlas-document.preview"
+            and claims.get("accession_staff_scope") is None
+            and (
+                "daylily:internal-user" not in user.cognito_groups or not is_staff_email(user.email)
+            )
+        ):
+            raise HTTPException(403, "Atlas preview requires a verified internal staff viewer")
+        tenant_ids = verified.get("tenant_ids") or []
+        tenant = request.app.state.service.backend.tenant_id
+        if not tenant:
+            # Dewey's retained global store remains global. Login's explicit
+            # primary tenant owns new document provenance and viewer policy.
+            tenant = verified.get("primary_tenant_id")
+        if not tenant or tenant not in tenant_ids:
+            raise HTTPException(403, "The delegated human is not entitled to this Dewey tenant")
+        claims["delegated_tenant_id"] = tenant
     actor = Principal(
         subject=user.user_sub,
         email=user.email,
         roles=tuple(user.roles),
         groups=tuple(user.cognito_groups),
-        internal=True,
+        internal=(
+            "daylily:internal-user" in user.cognito_groups
+            or user.email.rpartition("@")[2] in settings.registry_internal_domains
+        ),
         service=False,
         annotation_upload=operation in {"dewey.annotation.create", "dewey.annotation.complete"},
+        email_verified=claims["user"].get("email_verified") is True,
+        tenant_ids=tuple(claims["user"].get("tenant_ids") or ()),
     )
-    with principal_context(actor), authenticated_user_email_context(actor.email):
+    if calling_service == "atlas" and claims.get("accession_staff_scope") is not None:
+        from dewey_service.atlas_custody import StaffScope
+
+        scope = StaffScope.from_claims(claims, actor)
+        claims["delegated_tenant_id"] = str(scope.custody_tenant_id)
+        actor = replace(
+            actor,
+            atlas_staff_customers=tuple(map(str, scope.customer_tenant_ids)),
+            atlas_all_customers=scope.all_customers,
+            atlas_staff_custody_tenant_id=str(scope.custody_tenant_id),
+        )
+
+    def verify_session_record():
+        # Only the owner knows whether an existing file is a session record.
+        # Reuse the original credential, bound to this exact operation and file.
+        if protected_upload:
+            return claims
+        response = registered_request(
+            settings,
+            "external_broker_handoff_exchange_url",
+            {"delegation": {**authorization, "action": "hipaa_permission"}},
+        )
+        if response.status_code != 200:
+            raise HTTPException(
+                response.status_code if response.status_code in {401, 403} else 503,
+                "Login could not authorize this session record",
+            )
+        try:
+            decision = response.json()
+        except ValueError as exc:
+            raise HTTPException(503, "Invalid Login permission response") from exc
+        if not isinstance(decision, dict) or any(
+            decision.get(key) != claims.get(key)
+            for key in (
+                "calling_service",
+                "operation",
+                "operation_id",
+                "resource",
+                "accession_staff_scope",
+            )
+        ):
+            raise HTTPException(403, "Login delegation scope changed")
+        return decision
+
+    eligible = protected_upload or (
+        calling_service == "atlas"
+        and operation in {"dewey.atlas-document.resolve", "dewey.atlas-document.preview"}
+    )
+    with (
+        principal_context(actor),
+        authenticated_user_email_context(actor.email),
+        atlas_session_records.permission_request(
+            actor, verify_session_record if eligible else None
+        ),
+    ):
         yield actor, claims
 
 
@@ -220,7 +332,11 @@ def link_context(service, actor, euid, operation_id, body):
             fingerprint=fingerprint,
         )
         if replay is not None:
-            return replay.response
+            return {
+                **replay.response,
+                "euid_spec_version": binding_spec_version(record.euid_spec_version),
+                "tenant_id": str(record.tenant_id) if record.tenant_id else None,
+            }
         external = service._find_or_create_external_object(
             session,
             external_system="kahlo",

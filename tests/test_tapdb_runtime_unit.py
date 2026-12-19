@@ -2,23 +2,22 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from daylily_tapdb.issuance import IssuanceProfile
 
 from dewey_service.integrations import tapdb_runtime
 
 
-def test_ensure_tapdb_version_requires_exact_released_pair(monkeypatch):
-    versions = {"daylily-tapdb": "11.0.9", "meridian-euid": "0.4.8"}
+def test_ensure_tapdb_version_requires_exact_tapdb_release(monkeypatch):
+    versions = {"daylily-tapdb": "19.0.3"}
     monkeypatch.setattr(tapdb_runtime.importlib.metadata, "version", versions.__getitem__)
-    assert tapdb_runtime.ensure_tapdb_version() == "11.0.9"
-    for package, wrong in (("daylily-tapdb", "11.0.8"), ("meridian-euid", "0.4.7")):
-        expected = versions[package]
-        versions[package] = wrong
-        with pytest.raises(tapdb_runtime.TapDBRuntimeError, match="must be exactly"):
-            tapdb_runtime.ensure_tapdb_version()
-        versions[package] = expected
+    assert tapdb_runtime.ensure_tapdb_version() == "19.0.3"
+    versions["daylily-tapdb"] = "15.0.2"
+    with pytest.raises(tapdb_runtime.TapDBRuntimeError, match="must be exactly 19.0.3"):
+        tapdb_runtime.ensure_tapdb_version()
 
 
 def test_ensure_tapdb_version_requires_install(monkeypatch):
@@ -36,6 +35,70 @@ def test_tapdb_path_has_no_environment_or_discovery_fallback(path):
         tapdb_runtime._resolve_tapdb_config_path(
             namespace="dewey", client_id="dewey", config_path=path
         )
+
+
+def test_fixture_profile_covers_all_roles_and_fresh_definitions():
+    root = Path(__file__).resolve().parents[1]
+    profile = IssuanceProfile.from_mapping(
+        json.loads((root / "tests/support/meridian/issuance_profile.json").read_text())
+    )
+    assert profile.version == 2 and profile.mode == "canonical"
+    assert profile.site == "Z" and profile.spec_version == "2.0.0"
+    assert profile.registry_revision == "dewey-fixture-1"
+    assert profile.euid_format()["hyphens"] == 2
+    assert profile.role_prefixes.to_dict() == {
+        "generic": "DG",
+        "template": "DX",
+        "lineage": "DE",
+        "instances": {
+            "data/artifact/generic": {
+                "property": "storage_kind",
+                "values": {"object": "DF", "prefix": "DP"},
+            },
+            "data/artifact_set": "DFS",
+            "access/share": "DS",
+        },
+    }
+    for pack in (root / "config/tapdb_templates/dewey").glob("*.json"):
+        for item in json.loads(pack.read_text())["templates"]:
+            coordinate = tuple(item[field] for field in ("category", "type", "subtype"))
+            assert profile.accepts_template_prefix(item["instance_prefix"], coordinate=coordinate)
+
+
+@pytest.mark.parametrize(
+    "variant", ["approved", "historical", "different_storage_kind", "different_registry"]
+)
+def test_reserved_site_binds_exact_issuer_profile(monkeypatch, test_settings, variant, tmp_path):
+    from daylily_tapdb.cli import db_config
+
+    test_settings.tapdb_domain_code = "M"
+    root = Path(__file__).resolve().parents[1]
+    profile = json.loads((root / "tests/support/meridian/issuance_profile.json").read_text())
+    profile["site"] = "M"
+    approved = tmp_path / "approved-profile.json"
+    approved.write_text(json.dumps(profile))
+    test_settings.tapdb_issuance_profile_path = str(approved)
+    if variant == "historical":
+        profile = tapdb_runtime.ISSUANCE_PROFILE
+    elif variant == "different_storage_kind":
+        profile["role_prefixes"]["instances"]["data/artifact/generic"]["values"] = {
+            "object": "DP",
+            "prefix": "DF",
+        }
+    elif variant == "different_registry":
+        profile["registry_revision"] = "different-revision"
+    cfg = {
+        "domain_code": "M",
+        "owner_repo_name": "dewey",
+        "engine_type": test_settings.database_target,
+        "issuance_profile": profile,
+    }
+    monkeypatch.setattr(db_config, "get_db_config", lambda **kwargs: cfg)
+    if variant == "approved":
+        assert tapdb_runtime.load_runtime_config(test_settings) == cfg
+    else:
+        with pytest.raises(tapdb_runtime.TapDBRuntimeError, match="published Meridian 2"):
+            tapdb_runtime.load_runtime_config(test_settings)
 
 
 def test_runtime_config_resolves_declared_scope(test_settings):

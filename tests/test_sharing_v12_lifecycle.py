@@ -40,10 +40,9 @@ def test_create_replay_reports_current_revocation_without_reactivation(monkeypat
             target_kind="artifact_object",
             target_euid=member.euid,
             allowed_users=[READER.email],
-            expires_at=None,
             idempotency_key="fixture-create",
         )
-        assert code == 201 and created["expires_at"] is None
+        assert code == 201 and created["expires_at"] is not None
         assert created["owner_email"] == OWNER.email
         assert checked == [(member.euid, "share")]
         revoked = h.service.revoke_share(
@@ -55,7 +54,6 @@ def test_create_replay_reports_current_revocation_without_reactivation(monkeypat
             target_kind="artifact_object",
             target_euid=member.euid,
             allowed_users=[READER.email],
-            expires_at=None,
             idempotency_key="fixture-create",
         )
         assert replay["status"] == "revoked" and len(h.rows) == before

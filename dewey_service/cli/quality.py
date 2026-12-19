@@ -13,7 +13,7 @@ import sys
 
 import typer
 
-from dewey_service.cli._registry_v2 import REQUIRED, REQUIRED_MUTATING, register_group_commands
+from dewey_service.cli._registry import REQUIRED, REQUIRED_MUTATING, register_group_commands
 from dewey_service.cli.common import PROJECT_ROOT, project_subprocess_env
 
 quality_app = typer.Typer(help="Quality commands")

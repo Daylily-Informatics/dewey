@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from fastapi import HTTPException
 
@@ -117,6 +119,7 @@ def test_upload_complete_verify_lock_and_search(
         bucket=upload_session["bucket"],
         key=upload_session["key"],
         size=2048,
+        version_id="uploaded-pdf-version",
         content_type="application/pdf",
     )
     complete_code, artifact = service.complete_upload_session(
@@ -139,11 +142,14 @@ def test_upload_complete_verify_lock_and_search(
     lock_code, locked = service.lock_artifact_storage(
         artifact_euid=artifact["artifact_euid"],
         mode="GOVERNANCE",
-        retain_until="2027-01-01T00:00:00Z",
+        retain_until=(datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
         idempotency_key="idem-lock-1",
     )
     assert lock_code == 200
     assert locked["retention_mode"] == "GOVERNANCE"
+    assert set(storage.retentions) == {
+        (upload_session["bucket"], upload_session["key"], "uploaded-pdf-version")
+    }
 
     query = service.query_search_v2(
         {

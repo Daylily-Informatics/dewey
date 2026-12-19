@@ -90,7 +90,7 @@ def test_closed_literals_fail_without_aliases(field: str, value: str) -> None:
 
 def test_owner_identity_and_hash_identities_must_match() -> None:
     raw = _raw()
-    raw["external_object_id"] = "M-SRUN-DIFFERENT"
+    raw["external_object_id"] = "different-external-object"
     with pytest.raises(ValidationError, match="external_object_id must equal"):
         bind_request_hash(raw)
 
@@ -157,9 +157,9 @@ def test_required_tenant_site_and_evidence_are_strict() -> None:
 
 def test_dataset_root_and_file_paths_have_one_normal_form() -> None:
     raw = _raw()
-    raw["dataset_root_uri"] = "  s3://lsmc-internal-test/runs/M-SRUN-0001  "
+    raw["dataset_root_uri"] = "  s3://example-data/runs/example-run  "
     bound = bind_request_hash(raw)
-    assert bound["dataset_root_uri"] == "s3://lsmc-internal-test/runs/M-SRUN-0001/"
+    assert bound["dataset_root_uri"] == "s3://example-data/runs/example-run/"
 
     for invalid in (
         "https://example.test/run/",

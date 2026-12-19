@@ -4,29 +4,40 @@ from __future__ import annotations
 
 import json
 import secrets
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from typing import Any
 
 from daylily_tapdb import generic_instance, generic_instance_lineage
+from daylily_tapdb.euid import binding_spec_version
 from fastapi import HTTPException
 from sqlalchemy import String, and_, cast, exists, func, literal, or_, select, text
 from sqlalchemy.dialects.postgresql import JSONB, JSONPATH
 from sqlalchemy.orm import aliased
 
+from dewey_service import atlas_session_records as session_records
 from dewey_service.deletion_policy import reject_deletion
 from dewey_service.registry_access import (
     OPERATION_TEMPLATE,
     POLICY_TEMPLATE,
     TOKEN_TEMPLATE,
     Principal,
+    access_settings,
+    is_staff_email,
+    personal_token_status,
     principal,
     record_clause,
     require_record,
     validate_policy,
     visibility_clause,
 )
+from dewey_service.services import fsx_access
+from dewey_service.services.access_administration import AccessAdministrationMixin
 from dewey_service.services.base import DeweyNotFoundError
+from dewey_service.services.catalog_provenance import CatalogProvenanceMixin
+from dewey_service.services.report_bundles import ReportBundleServiceMixin
+from dewey_service.services.share_notifications import ShareNotificationMixin
 from dewey_service.tapdb_backend import (
     ARTIFACT_SET_TEMPLATE,
     ARTIFACT_TEMPLATE,
@@ -35,18 +46,46 @@ from dewey_service.tapdb_backend import (
     utc_now_iso,
 )
 
+STUDY_SEARCH_PATHS = frozenset(
+    {
+        "metadata.experiment_id",
+        "metadata.sample_id",
+        "metadata.assay",
+        "metadata.assay_version",
+        "metadata.series",
+        "metadata.controller_role",
+        "metadata.benchmark_footprints",
+        "metadata.condition_keys",
+        "metadata.controller_id",
+        "metadata.tags",
+        "metadata.budget_name",
+        "metadata.cost_center",
+        "metadata.cluster",
+        "metadata.genome_build",
+        "metadata.dayoa_release",
+        "metadata.comparison_role",
+        "metadata.platform_arm",
+        "metadata.analysis_units",
+        "metadata.run_status",
+        "metadata.run_started_at",
+        "metadata.run_finished_at",
+    }
+)
 
-from dewey_service.services.share_notifications import ShareNotificationMixin
-from dewey_service.services.access_administration import AccessAdministrationMixin
 
-
-class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
-    def _registry_event(self, session, record, action):
+class RegistryServiceMixin(
+    CatalogProvenanceMixin,
+    ReportBundleServiceMixin,
+    AccessAdministrationMixin,
+    ShareNotificationMixin,
+):
+    def _registry_event(self, session, record, action, *, details=None):
         receipt = self.backend.create_instance(
             session,
             template_code=OPERATION_TEMPLATE,
             name=action,
             json_addl={
+                **(details or {}),
                 "operation": action,
                 "actor": principal().subject,
                 "created_at": utc_now_iso(),
@@ -86,20 +125,27 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                 or not 0 <= data["listing_cache_ttl_seconds"] <= 300
             ):
                 raise HTTPException(503, "Invalid persisted listing cache TTL")
-            return {**{key: data[key] for key in keys}, "share_expiry_policy": {
-                "scope": "original_creator_and_entire_audience",
-                "internal_domains": ["lsmc.com", "lsmc.bio"],
-                "internal_default_lifetime_days": None, "bounded_default_lifetime_days": 14,
-                "bounded_max_lifetime_days": 365,
-                "configured_share_lifetime_is_scoped_override": False,
-                "share_lifetime_days_field_scope": "historical_persisted_setting_not_used_for_creation",
-                "description": "Persisted legacy lifetime is not a global authorization. Creator/audience policy determines defaults and no-expiry eligibility."}}
+            return {
+                **{key: data[key] for key in keys},
+                "share_expiry_policy": {
+                    "scope": "original_creator_and_entire_audience",
+                    "internal_domains": access_settings().share_internal_domains,
+                    "internal_default_lifetime_days": None,
+                    "bounded_default_lifetime_days": 14,
+                    "bounded_max_lifetime_days": 365,
+                    "configured_share_lifetime_is_scoped_override": False,
+                    "share_lifetime_days_field_scope": "historical_persisted_setting_not_used_for_creation",
+                    "description": "Persisted legacy lifetime is not a global authorization. Creator/audience policy determines defaults and no-expiry eligibility.",
+                },
+            }
 
     def update_registry_defaults(self, changes):
         if not principal().admin:
             raise HTTPException(403, "Admin access required")
         if "share_lifetime_days" in changes:
-            raise ValueError("Global share lifetime edits are unsupported; creator/audience scoped rules are fixed")
+            raise ValueError(
+                "Global share lifetime edits are unsupported; creator/audience scoped rules are fixed"
+            )
         if not changes or set(changes) - {
             "delivery_lifetime_seconds",
             "listing_cache_ttl_seconds",
@@ -152,7 +198,15 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             self.storage.listing_cache.invalidate()
         return result
 
-    def register_registry(self, data: dict[str, Any], *, idempotency_key: str):
+    def register_registry(
+        self,
+        data: dict[str, Any],
+        *,
+        idempotency_key: str,
+        token_request=None,
+        receipt_only=False,
+        registration_session=None,
+    ):
         """Register one explicit object, prefix, or set; never discover members."""
         from urllib.parse import urlsplit
 
@@ -168,6 +222,8 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             "description",
             "metadata",
             "member_euids",
+            "namespace",
+            "registration_evidence",
             "producer_system",
             "version_id",
             "artifact_type",
@@ -179,19 +235,134 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
         kind = data.get("kind")
         if kind not in {"object", "prefix", "set"}:
             raise ValueError("kind must explicitly be object, prefix, or set")
+        if "registration_evidence" in data and (not actor.service or kind != "object"):
+            raise HTTPException(403, "Only an authorized service can attest file evidence")
+        if data.get("namespace") is not None and kind == "set":
+            raise ValueError("A set selects its local or cloud members by EUID")
+        if data.get("version_id") is not None and (
+            kind != "object" or not str(data["version_id"]).strip() or data["version_id"] == "null"
+        ):
+            raise ValueError("Only files can specify an immutable version ID")
         metadata = data.get("metadata", {})
         if not isinstance(metadata, dict):
             raise ValueError("metadata must be a JSON object")
         name = str(data.get("name") or "").strip()
-        fingerprint = self._fingerprint(data)
-        with self.backend.session_scope(commit=True) as session:
-            replay = self._idempotency_replay(
+        # Historical full receipts use the original fingerprint. A key always
+        # replays its original result and status, including the chosen projection.
+        fingerprint = self._fingerprint(
+            {"data": data, "projection": "receipt"} if receipt_only else data
+        )
+        payload = None
+        inspected_payload = None
+        observations = None
+        if kind != "set":
+            if data.get("member_euids"):
+                raise ValueError("Only sets accept member_euids")
+            uri = data.get("uri")
+            if not isinstance(uri, str):
+                raise ValueError("An explicit S3 or HTTP(S) URI is required")
+            if data.get("namespace") is not None:
+                from dewey_service.prefix_revisions import local_coordinate
+
+                bucket, key = local_coordinate(
+                    self.backend.settings, data["namespace"], uri, prefix=kind == "prefix"
+                )
+                backend = "local"
+            elif uri.startswith("s3://"):
+                bucket, key, uri = parse_s3_uri(uri, prefix=kind == "prefix")
+                if kind == "object" and not key:
+                    raise ValueError("An object requires an exact S3 key")
+                backend = "s3"
+            else:
+                parsed = urlsplit(uri)
+                if (
+                    kind != "object"
+                    or parsed.scheme not in {"http", "https"}
+                    or not parsed.netloc
+                    or parsed.username
+                    or parsed.password
+                ):
+                    raise ValueError(
+                        "URL references require an HTTP(S) object URL without embedded credentials"
+                    )
+                backend, bucket, key = (
+                    parsed.scheme,
+                    parsed.netloc,
+                    parsed.path + ("?" + parsed.query if parsed.query else ""),
+                )
+            if backend != "s3" and data.get("version_id") is not None:
+                raise ValueError("Only S3 files accept an AWS VersionId")
+            payload = {
+                "storage_kind": kind,
+                "node_kind": "folder" if kind == "prefix" else "file",
+                "is_terminal": kind == "object",
+                "artifact_type": data.get("artifact_type") or kind,
+                "storage_backend": backend,
+                "bucket": bucket,
+                "key": key,
+                "storage_uri": uri,
+                "source_uri": uri,
+                "version_id": data.get("version_id"),
+                "metadata": metadata,
+                "description": data.get("description"),
+                "original_filename": name or key.rstrip("/").rpartition("/")[2] or bucket,
+                "producer_system": data.get("producer_system") or "dewey",
+                "checksums": {},
+                "storage_status": "registered",
+                "import_mode": "register",
+            }
+            if "registration_evidence" in data:
+                payload["registration_evidence"] = data["registration_evidence"]
+            if backend == "local":
+                payload["namespace"] = data["namespace"]
+            payload["artifact_identity_key"] = self._artifact_identity_key(payload)
+        from dewey_service.multiqc_bundle import html_candidate
+
+        def audit_success(session, code):
+            if token_request is not None and actor.token_euid:
+                self.record_token_request(actor, **token_request, status_code=code, session=session)
+
+        def replay_registration(session):
+            # Serialize the receipt as well as the storage identity, including
+            # concurrent requests that reuse a key for different coordinates.
+            self.backend.lock_external_key(
+                session, operation="registry.register", key=str(idempotency_key or "").strip()
+            )
+            return self._idempotency_replay(
                 session,
                 operation="registry.register",
                 idempotency_key=idempotency_key,
                 fingerprint=fingerprint,
             )
+
+        if (
+            payload is not None
+            and payload["storage_backend"] != "local"
+            and html_candidate(payload)
+        ):
+            # A completed retry must not re-download a report or require its
+            # original bytes to remain available. No session survives this block.
+            with self.backend.session_scope(commit=True) as session:
+                replay = replay_registration(session)
+                if replay is not None:
+                    audit_success(session, replay.status_code)
+                    return replay.status_code, replay.response
+                self.require_storage_access(
+                    payload["bucket"], payload["key"], action="metadata", session=session
+                )
+            observations = {}
+            inspected_payload = self._prepare_multiqc_payload(
+                None, payload, observations=observations
+            )
+        context = (
+            self.backend.session_scope(commit=True)
+            if registration_session is None
+            else nullcontext(registration_session)
+        )
+        with context as session:
+            replay = replay_registration(session)
             if replay is not None:
+                audit_success(session, replay.status_code)
                 return replay.status_code, replay.response
             if kind == "set":
                 if data.get("uri") or not name:
@@ -225,54 +396,11 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                     )
                 code = 201
             else:
-                if data.get("member_euids"):
-                    raise ValueError("Only sets accept member_euids")
-                uri = data.get("uri")
-                if not isinstance(uri, str):
-                    raise ValueError("An explicit S3 or HTTP(S) URI is required")
-                if uri.startswith("s3://"):
-                    bucket, key, uri = parse_s3_uri(uri, prefix=kind == "prefix")
-                    if kind == "object" and not key:
-                        raise ValueError("An object requires an exact S3 key")
-                    backend = "s3"
-                    self.require_storage_access(bucket, key, action="metadata", session=session)
-                else:
-                    parsed = urlsplit(uri)
-                    if (
-                        kind != "object"
-                        or parsed.scheme not in {"http", "https"}
-                        or not parsed.netloc
-                        or parsed.username
-                        or parsed.password
-                    ):
-                        raise ValueError(
-                            "URL references require an HTTP(S) object URL without embedded credentials"
-                        )
-                    backend, bucket, key = (
-                        parsed.scheme,
-                        parsed.netloc,
-                        parsed.path + ("?" + parsed.query if parsed.query else ""),
+                if payload["storage_backend"] == "s3":
+                    self.require_storage_access(
+                        payload["bucket"], payload["key"], action="metadata", session=session
                     )
-                payload = {
-                    "storage_kind": kind,
-                    "node_kind": "folder" if kind == "prefix" else "file",
-                    "is_terminal": kind == "object",
-                    "artifact_type": data.get("artifact_type") or kind,
-                    "storage_backend": backend,
-                    "bucket": bucket,
-                    "key": key,
-                    "storage_uri": uri,
-                    "source_uri": uri,
-                    "version_id": data.get("version_id"),
-                    "metadata": metadata,
-                    "description": data.get("description"),
-                    "original_filename": name or key.rstrip("/").rpartition("/")[2] or bucket,
-                    "producer_system": data.get("producer_system") or "dewey",
-                    "checksums": {},
-                    "storage_status": "registered",
-                    "import_mode": "register",
-                }
-                payload["artifact_identity_key"] = self._artifact_identity_key(payload)
+                uri = payload["storage_uri"]
                 lock_key = int.from_bytes(
                     sha256((uri + "\0" + str(data.get("version_id") or "")).encode()).digest()[:8],
                     "big",
@@ -284,6 +412,7 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                     .filter(
                         generic_instance.json_addl["storage_uri"].astext == uri,
                         generic_instance.json_addl["storage_kind"].astext == kind,
+                        generic_instance.json_addl["namespace"].astext == data.get("namespace"),
                         func.coalesce(generic_instance.json_addl["version_id"].astext, "")
                         == str(data.get("version_id") or ""),
                     )
@@ -292,14 +421,51 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                 )
                 for match in existing:
                     require_record(self.backend, session, match, "metadata")
+                if len(existing) > 1:
+                    raise HTTPException(
+                        409,
+                        "Multiple registered identities share this coordinate. Reconcile them in Dewey.",
+                    )
+                if payload["storage_backend"] == "local":
+                    inspected_payload = payload
+                elif inspected_payload is not None:
+                    self._revalidate_multiqc_inspection(
+                        session, payload, inspected_payload, observations
+                    )
                 if existing:
                     record, code = existing[0], 200
+                    from dewey_service.file_versions import link_file_version
+
+                    link_file_version(self, session, record)
+                    prepared = (
+                        inspected_payload
+                        if inspected_payload is not None
+                        else self._prepare_multiqc_payload(session, payload)
+                    )
+                    if prepared.get("report_bundle") != normalize_instance_payload(record).get(
+                        "report_bundle"
+                    ):
+                        require_record(self.backend, session, record, "edit")
+                        self.backend.update_instance_json(
+                            session, record, {"report_bundle": prepared.get("report_bundle")}
+                        )
                 else:
                     code, result = self._upsert_artifact_record(
-                        session, payload=payload, created_at=utc_now_iso()
+                        session,
+                        payload=inspected_payload if inspected_payload is not None else payload,
+                        created_at=utc_now_iso(),
+                        inspect_report=inspected_payload is None,
                     )
-                    record = self._registry_record(session, result["artifact_euid"])
-            body = self._registry_payload(session, record)
+                    if (
+                        receipt_only
+                        and code == 201
+                        and kind == "prefix"
+                        and payload["storage_backend"] == "s3"
+                    ):
+                        record = self._created_prefix_for_receipt(session, result)
+                    else:
+                        record = self._registry_record(session, result["artifact_euid"])
+            body = self._registry_write_response(session, record, receipt_only=receipt_only)
             self._store_idempotency(
                 session,
                 operation="registry.register",
@@ -308,6 +474,7 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                 status_code=code,
                 response=body,
             )
+            audit_success(session, code)
             return code, body
 
     def _registry_query(self, session, *, scopes=("artifact", "artifact_set"), authorize=True):
@@ -331,6 +498,11 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             generic_instance.type.in_(scopes),
             generic_instance.is_deleted.is_(False),
         )
+        from dewey_service.registry_access import current_principal
+
+        actor = current_principal()
+        if actor is not None and actor.registry_tenant is not None:
+            query = query.filter(generic_instance.tenant_id == actor.registry_tenant)
         return (
             query.filter(
                 generic_instance.bstatus != "archived",
@@ -339,6 +511,39 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             if authorize
             else query
         )
+
+    def _created_prefix_for_receipt(self, session, artifact):
+        # The insert and receipt share this transaction. Use the coordinates
+        # returned by the persisted artifact. Prefix metadata always requires
+        # native record visibility, including inherited restrictions.
+        key = artifact["key"]
+        target = self._registry_query(session, authorize=False).filter(
+            generic_instance.euid == artifact["artifact_euid"],
+            generic_instance.bstatus != "archived",
+        )
+        for record, allowed in self._storage_record_access_batch(
+            session, target, "metadata", exact_target_key=key
+        ):
+            if allowed:
+                return record
+        raise DeweyNotFoundError("Dewey record not found or not visible")
+
+    def _authorize_receipt_records(self, session, record_ids):
+        from itertools import batched
+
+        directly_visible = (
+            self._registry_query(session, authorize=False)
+            .with_entities(generic_instance.euid)
+            .filter(
+                generic_instance.bstatus != "archived",
+                record_clause(session, generic_instance, "metadata", batch_ancestors=True),
+            )
+        )
+        for batch in batched(record_ids, 500):
+            seen = {row[0] for row in directly_visible.filter(generic_instance.euid.in_(batch))}
+            for euid in batch:
+                if euid not in seen:
+                    self._registry_record(session, euid)
 
     def _registry_record(self, session, euid: str, *, action="metadata", lock=False):
         query = self._registry_query(session, authorize=False).filter(
@@ -355,6 +560,12 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             )
             if candidate is not None:
                 data = normalize_instance_payload(candidate)
+                if data.get(session_records.MARKER):
+                    # The protected record is invisible until Login admits this exact
+                    # request. It can never be authorized by a share or an alias.
+                    session_records.require_permission(principal())
+                    require_record(self.backend, session, candidate, action)
+                    return candidate
                 # Prefix/set metadata contains broad membership. Recipients use the filtered share browser.
                 if data.get("storage_backend") == "s3" and data.get("storage_kind") == "object":
                     authorization = self.authorize_shared_storage(
@@ -379,6 +590,24 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             )
         return rows[0]
 
+    def _registry_write_response(self, session, record, *, receipt_only):
+        if not receipt_only:
+            return self._registry_payload(session, record)
+        data = normalize_instance_payload(record)
+        # Native idempotency replay uses the typed identity to check current
+        # record visibility before returning any historical receipt metadata.
+        typed_identity = "artifact_set_euid" if record.type == "artifact_set" else "artifact_euid"
+        return {
+            "euid": record.euid,
+            typed_identity: record.euid,
+            "euid_spec_version": binding_spec_version(record.euid_spec_version),
+            "tenant_id": str(record.tenant_id) if record.tenant_id else None,
+            "kind": "set" if record.type == "artifact_set" else data["storage_kind"],
+            "dewey_path": f"/records/{record.euid}",
+            "storage_uri": data.get("storage_uri"),
+            "metadata": dict(data.get("metadata") or {}),
+        }
+
     def _registry_payload(self, session, record, *, details=True, summary=False):
         if summary:
             data = normalize_instance_payload(record)
@@ -388,6 +617,9 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                     "storage_kind",
                     "storage_uri",
                     "storage_backend",
+                    "storage_class",
+                    "version_id",
+                    "namespace",
                     "key",
                     "size",
                     "content_type",
@@ -412,10 +644,17 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             kind = "share"
         else:
             raise ValueError("Unsupported registry record")
+        if (
+            record.type == "artifact"
+            and normalize_instance_payload(record).get("report_bundle") is not None
+        ):
+            value["report_bundle"] = normalize_instance_payload(record)["report_bundle"]
         value.update(
             {
                 "euid": record.euid,
                 "kind": kind,
+                "euid_spec_version": binding_spec_version(record.euid_spec_version),
+                "tenant_id": str(record.tenant_id) if record.tenant_id else None,
                 "record_type": record.type,
                 "source_kind": f"dewey.{record.type}",
                 "name": record.name,
@@ -440,10 +679,17 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             policy = normalize_instance_payload(self._registry_policy(session, record))
             value["owner"] = policy.get("owner_email") or policy["owner_subject"]
             actor = principal()
-            capabilities["owner"] = actor.writable and (
-                actor.admin
-                or policy["owner_subject"] == actor.subject
-                or bool(actor.email and policy.get("owner_email") == actor.email)
+            restricted = normalize_instance_payload(record).get(session_records.MARKER)
+            if restricted:
+                value["custody_policy"] = session_records.POLICY
+            capabilities["owner"] = (
+                not restricted
+                and actor.writable
+                and (
+                    actor.admin
+                    or policy["owner_subject"] == actor.subject
+                    or bool(actor.email and policy.get("owner_email") == actor.email)
+                )
             )
             if capabilities["edit"] or capabilities["share"]:
                 value["permissions"] = {
@@ -489,9 +735,10 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
         if projection not in {"full", "summary"}:
             raise ValueError("Record projection must be full or summary")
         with self.backend.session_scope(commit=False) as session:
-            return self._registry_payload(
-                session, self._registry_record(session, euid), summary=projection == "summary"
-            )
+            record = self._registry_record(session, euid)
+            item = self._registry_payload(session, record, summary=projection == "summary")
+            fsx_access.include_access_decisions(session, [record], [item])
+            return item
 
     def registry_section(self, euid, section, *, page=1, limit=25):
         if section not in {"metadata", "activity", "members"}:
@@ -573,6 +820,8 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             member_counts.update(counts)
         fields = (
             "euid",
+            "euid_spec_version",
+            "tenant_id",
             "kind",
             "record_type",
             "source_kind",
@@ -604,6 +853,8 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             if record.type == "artifact_set":
                 value = {
                     "euid": record.euid,
+                    "euid_spec_version": binding_spec_version(record.euid_spec_version),
+                    "tenant_id": str(record.tenant_id) if record.tenant_id else None,
                     "kind": "set",
                     "record_type": record.type,
                     "source_kind": "dewey.artifact_set",
@@ -618,7 +869,14 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             else:
                 value = self._registry_payload(session, record, details=False)
                 value["created_at"] = created_at
-            items.append({key: value[key] for key in fields if key in value})
+            item = {key: value[key] for key in fields if key in value}
+            if record.type in {"artifact", "artifact_set"}:
+                metadata = payload.get("metadata")
+                if isinstance(metadata, dict):
+                    for key in ("run_started_at", "run_finished_at", "run_status"):
+                        if isinstance(metadata.get(key), str):
+                            item[key] = metadata[key]
+            items.append(item)
         return items
 
     def share_registry(self, euid, data, *, idempotency_key):
@@ -636,6 +894,7 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             "denied_emails",
             "delivery_modes",
             "content_mode",
+            "read_mode",
             "report_entrypoint",
             "report_bundle_root",
         }
@@ -663,7 +922,9 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                 if type(days) is not int or days < 1:
                     raise ValueError("Invalid share lifetime")
                 try:
-                    args["expires_at"] = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+                    args["expires_at"] = (
+                        datetime.now(timezone.utc) + timedelta(days=days)
+                    ).isoformat()
                 except OverflowError as exc:
                     raise ValueError("Share lifetime exceeds the supported calendar") from exc
         return self.create_share(
@@ -676,6 +937,19 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
     def _registry_share_manager(self, session, share):
         actor = principal()
         data = normalize_instance_payload(share)
+        from dewey_service.share_context import current_share_audit_context
+
+        if current_share_audit_context().get("public_recipient") or actor.recipient_only:
+            return False
+        if not actor.service and (not actor.email_verified or not is_staff_email(actor.email)):
+            return False
+        from dewey_service.qeo_source import current_target
+
+        target = current_target()
+        if target:
+            members = self._share_members(session, share)
+            if len(members) == 1 and members[0].euid == target:
+                return True
         if (
             actor.admin
             or data.get("owner_subject") == actor.subject
@@ -698,7 +972,7 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
         email = str(email).strip().lower()
         if email.count("@") != 1 or any(c.isspace() for c in email) or not principal().writable:
             raise ValueError("An explicit recipient email and write access are required")
-        endpoint = os.environ.get("LSMC_AUTH_BROKER_SHARE_RECIPIENT_PREPARE_URL", "")
+        endpoint = os.environ.get("DAYLILY_AUTH_BROKER_SHARE_RECIPIENT_PREPARE_URL", "")
         parsed = urlsplit(endpoint)
         if (
             parsed.scheme != "https"
@@ -768,7 +1042,7 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                 },
                 headers={
                     "Authorization": "Bearer " + settings.external_broker_service_token,
-                    "x-lsmc-service-id": "dewey",
+                    "x-daylily-service-id": "dewey",
                 },
                 timeout=(10, 30),
                 allow_redirects=False,
@@ -798,14 +1072,31 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             )
         return {"share_euid": euid, "operation_euid": operation_euid, "status": state}
 
-    def update_registry(self, euid: str, changes: dict[str, Any]):
-        if not changes or set(changes) - {"name", "description", "metadata"}:
-            raise ValueError("Editable fields are name, description and metadata")
+    def update_registry(self, euid: str, changes: dict[str, Any], *, receipt_only=False):
+        if not changes or set(changes) - {
+            "name",
+            "description",
+            "metadata",
+            "metadata_updates",
+            "add_tags",
+        }:
+            raise ValueError(
+                "Editable fields are name, description, metadata, metadata_updates and add_tags"
+            )
         if "metadata" in changes and not isinstance(changes["metadata"], dict):
             raise ValueError("metadata must be a JSON object")
+        merge_metadata = "metadata_updates" in changes or "add_tags" in changes
+        if merge_metadata and "metadata" in changes:
+            raise ValueError("Choose either full metadata replacement or metadata_updates/add_tags")
         with self.backend.session_scope(commit=True) as session:
             record = self._registry_record(session, euid, action="edit", lock=True)
-            updates = {k: v for k, v in changes.items() if k != "name"}
+            updates = {k: v for k, v in changes.items() if k in {"metadata", "description"}}
+            if merge_metadata:
+                updates["metadata"] = self._merge_registry_metadata(record, changes)
+            if "metadata" in updates:
+                from dewey_service.analysis_snapshot import protect_owner_metadata
+
+                protect_owner_metadata(record, updates["metadata"])
             if "name" in changes:
                 name = str(changes["name"]).strip()
                 if not name:
@@ -814,7 +1105,62 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                 updates["label" if record.type == "artifact_set" else "original_filename"] = name
             self.backend.update_instance_json(session, record, updates)
             self._registry_event(session, record, "metadata_updated")
-            return self._registry_payload(session, record)
+            return self._registry_write_response(session, record, receipt_only=receipt_only)
+
+    @staticmethod
+    def _merge_registry_metadata(record, changes):
+        existing = normalize_instance_payload(record).get("metadata", {})
+        fields = changes.get("metadata_updates", {})
+        if not isinstance(existing, dict) or not isinstance(fields, dict):
+            raise ValueError("Existing metadata and metadata_updates must be JSON objects")
+        if "tags" in fields:
+            raise ValueError("Use add_tags to preserve existing tags")
+        merged = {**existing, **fields}
+        if "add_tags" in changes:
+            current = existing.get("tags", [])
+            added = changes["add_tags"]
+            if not isinstance(current, list) or not isinstance(added, list):
+                raise ValueError("Existing tags and add_tags must be arrays")
+            if not all(isinstance(tag, str) for tag in current):
+                raise ValueError("Existing tags must be strings")
+            if not all(isinstance(tag, str) and tag.strip() for tag in added):
+                raise ValueError("add_tags must contain nonempty strings")
+            existing_tags = set(current)
+            new_tags = [tag for tag in dict.fromkeys(added) if tag not in existing_tags]
+            merged["tags"] = [*current, *new_tags]
+        return merged
+
+    def update_fsx_access(self, euid: str, requirement: fsx_access.FSxRequirement | None):
+        if requirement not in {None, "immediate", "restore_allowed"}:
+            raise ValueError("requirement must be immediate, restore_allowed or null")
+        with self.backend.session_scope(commit=True) as session:
+            record = self._registry_record(session, euid, action="edit", lock=True)
+            data = normalize_instance_payload(record)
+            if (
+                record.type != "artifact"
+                or data.get("storage_backend") != "s3"
+                or data.get("storage_kind") not in {"object", "prefix"}
+            ):
+                raise ValueError(
+                    "FSx access requirements apply to S3 object and prefix registrations"
+                )
+            previous = data.get(fsx_access.REQUIREMENT_FIELD)
+            if previous != requirement:
+                self.backend.update_instance_json(
+                    session, record, {fsx_access.REQUIREMENT_FIELD: requirement}
+                )
+                self._registry_event(
+                    session,
+                    record,
+                    "fsx_access_updated",
+                    details={
+                        "previous_requirement": previous,
+                        "requirement": requirement,
+                    },
+                )
+            item = {"euid": euid}
+            fsx_access.include_access_decisions(session, [record], [item])
+            return item
 
     def archive_registry(self, euid: str):
         reject_deletion()
@@ -846,6 +1192,8 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             raise HTTPException(403, "Ownership changes require write access")
         with self.backend.session_scope(commit=True) as session:
             record = self._registry_record(session, euid, lock=True)
+            if normalize_instance_payload(record).get(session_records.MARKER):
+                raise HTTPException(403, "Session record ownership is fixed")
             policy = self._registry_policy(session, record)
             prior = normalize_instance_payload(policy)
             if not (
@@ -897,8 +1245,19 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
         }
         if sort not in columns or direction not in {"asc", "desc"}:
             raise ValueError("Invalid registry sort")
+        property_filters = data.get("property_filters") or []
+        include_fsx = data.get("include_fsx_access", False)
+        if type(include_fsx) is not bool:
+            raise ValueError("include_fsx_access must be a boolean")
+        include_fsx = include_fsx or any(
+            str(rule["path"]).strip() in fsx_access.SEARCH_PATHS for rule in property_filters
+        )
+        study_query = bool(
+            set(scopes) <= {"artifact", "artifact_set"}
+            and any(str(rule["path"]).strip() in STUDY_SEARCH_PATHS for rule in property_filters)
+        )
         with self.backend.session_scope(commit=False) as session:
-            query = self._registry_query(session, scopes=scopes)
+            query = self._registry_query(session, scopes=scopes, authorize=not study_query)
             if data.get("owner") or data.get("owned_by_me"):
                 from dewey_service.registry_access import owner_clause
 
@@ -978,7 +1337,7 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                         if op == "gte"
                         else generic_instance.created_dt <= value
                     )
-            for rule in data.get("property_filters") or []:
+            for rule in property_filters:
                 path = str(rule["path"]).strip()
                 op = str(rule.get("op", "eq")).strip().lower()
                 value = rule.get("value")
@@ -1007,6 +1366,9 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                     "name": generic_instance.name,
                     "record_type": generic_instance.type,
                 }
+                if path in fsx_access.SEARCH_PATHS:
+                    query = query.filter(fsx_access.s3_registration(generic_instance))
+                    direct[path] = fsx_access.search_column(generic_instance, path)
                 if path in direct:
                     column = direct[path]
                     if op == "eq":
@@ -1052,11 +1414,26 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                     else:
                         expression = json_path
                     filter_external = aliased(generic_instance) if external_path else None
-                    condition = func.jsonb_path_exists(
-                        filter_external.json_addl if external_path else generic_instance.json_addl,
-                        cast(literal(expression), JSONPATH),
-                        literal({"value": value}, type_=JSONB),
-                    )
+                    if (
+                        study_query
+                        and rule["path"] in STUDY_SEARCH_PATHS
+                        and op in operators
+                        and isinstance(value, str)
+                    ):
+                        # PostgreSQL can use a JSONB GIN index for @? equality. JSON
+                        # literals preserve exact string and array-member semantics.
+                        predicate = f"{json_path} ? (@ {operators[op]} {json.dumps(value)})"
+                        condition = generic_instance.json_addl.bool_op("@?")(
+                            cast(literal(predicate), JSONPATH)
+                        )
+                    else:
+                        condition = func.jsonb_path_exists(
+                            filter_external.json_addl
+                            if external_path
+                            else generic_instance.json_addl,
+                            cast(literal(expression), JSONPATH),
+                            literal({"value": value}, type_=JSONB),
+                        )
                     if external_path:
                         relation_link = aliased(generic_instance_lineage)
                         external_link = aliased(generic_instance_lineage)
@@ -1085,6 +1462,21 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                     if op == "exists" and value is False:
                         condition = ~condition
                 query = query.filter(condition)
+            if study_query:
+                # Resolve matching catalog IDs before the correlated per-record
+                # access predicates. Both pagination and totals use authorized rows.
+                candidates = query.with_entities(generic_instance.uid).cte("study_candidates")
+                candidates = candidates.prefix_with("MATERIALIZED", dialect="postgresql")
+                query = (
+                    session.query(generic_instance)
+                    .join(candidates, candidates.c.uid == generic_instance.uid)
+                    .filter(
+                        generic_instance.bstatus != "archived",
+                        visibility_clause(
+                            session, generic_instance, types=scopes, batch_ancestors=True
+                        ),
+                    )
+                )
             facets = total = None
             if include_totals or counts_only:
                 facets = {key: 0 for key in ("artifact", "artifact_set", "share")}
@@ -1112,6 +1504,8 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             records = records[:page_size]
             if projection == "summary":
                 items = self._registry_summary_items(session, records)
+                if include_fsx:
+                    fsx_access.include_access_decisions(session, records, items)
                 return {
                     "items": items,
                     "facets": facets,
@@ -1123,6 +1517,8 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                     "timing_ms": int((perf_counter() - started) * 1000),
                 }
             items = [self._registry_payload(session, record, details=False) for record in records]
+            if include_fsx:
+                fsx_access.include_access_decisions(session, records, items)
             for item, record in zip(items, records):
                 if record.type == "artifact":
                     item["external_objects"] = self._artifact_external_objects(session, record)
@@ -1257,9 +1653,7 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                 raise HTTPException(401, "Invalid Dewey user token")
             token_euid = row.euid
             data = normalize_instance_payload(row)
-            if data["status"] != "active" or datetime.fromisoformat(
-                data["expires_at"]
-            ) <= datetime.now(timezone.utc):
+            if personal_token_status(data, datetime.now(timezone.utc)) != "active":
                 raise HTTPException(401, "Dewey user token is revoked or expired")
         binding = {}
         if data.get("identity_grant_id"):
@@ -1294,16 +1688,20 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
             query = self.backend._template_query(session, template_code=TOKEN_TEMPLATE)
             if own_only or not actor.admin:
                 query = query.filter(generic_instance.json_addl["subject"].astext == actor.subject)
-            return [
-                {
-                    "euid": r.euid,
-                    "name": r.name,
-                    "email": normalize_instance_payload(r)["email"],
-                    "status": normalize_instance_payload(r)["status"],
-                    "expires_at": normalize_instance_payload(r)["expires_at"],
-                }
-                for r in query.order_by(generic_instance.created_dt.desc()).all()
-            ]
+            now = datetime.now(timezone.utc)
+            items = []
+            for row in query.order_by(generic_instance.created_dt.desc()).all():
+                data = normalize_instance_payload(row)
+                items.append(
+                    {
+                        "euid": row.euid,
+                        "name": row.name,
+                        "email": data["email"],
+                        "status": personal_token_status(data, now),
+                        "expires_at": data["expires_at"],
+                    }
+                )
+            return items
 
     def revoke_registry_token(self, euid: str, *, own_only: bool = False):
         actor = principal()
@@ -1318,8 +1716,14 @@ class RegistryServiceMixin(AccessAdministrationMixin, ShareNotificationMixin):
                 raise DeweyNotFoundError("Token not found")
             data = normalize_instance_payload(row)
             self.backend.update_instance_json(
-                session, row, {"status": "revoked", "revoked_at": utc_now_iso(),
-                               "revoked_by": actor.subject, "revoked_by_email": actor.email}
+                session,
+                row,
+                {
+                    "status": "revoked",
+                    "revoked_at": utc_now_iso(),
+                    "revoked_by": actor.subject,
+                    "revoked_by_email": actor.email,
+                },
             )
             self._registry_event(session, row, "personal_token_revoked")
         # Local revocation takes effect even if the identity service is unavailable.

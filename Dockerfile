@@ -28,26 +28,26 @@ ARG SETUPTOOLS_SCM_PRETEND_VERSION
 ARG DEWEY_BUILD_SHA
 ARG DEWEY_BUILD_BRANCH
 LABEL org.opencontainers.image.version=${SETUPTOOLS_SCM_PRETEND_VERSION} \
-    org.opencontainers.image.revision=${DEWEY_BUILD_SHA} \
-    org.opencontainers.image.source="https://github.com/Daylily-Informatics/dewey.git"
+    org.opencontainers.image.revision=${DEWEY_BUILD_SHA}
 
 ENV PATH="/app/.venv/bin:${PATH}" \
     DEWEY_BUILD_SHA=${DEWEY_BUILD_SHA} \
     DEWEY_BUILD_BRANCH=${DEWEY_BUILD_BRANCH} \
+    DEWEY_TESSERACT_EXECUTABLE=/usr/bin/tesseract \
     DEWEY_EXECUTION_BACKEND=dewey-container \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends postgresql-client \
+    && apt-get install -y --no-install-recommends postgresql-client tesseract-ocr tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
-RUN addgroup --system lsmc && adduser --system --ingroup lsmc --home /app lsmc
+RUN addgroup --system daylily && adduser --system --ingroup daylily --home /app daylily
 WORKDIR /app
-COPY --from=builder --chown=lsmc:lsmc /app /app
-COPY --chown=lsmc:lsmc docker/entrypoint.sh /entrypoint.sh
+COPY --from=builder --chown=daylily:daylily /app /app
+COPY --chown=daylily:daylily docker/entrypoint.sh /entrypoint.sh
 RUN chmod 0755 /entrypoint.sh
-USER lsmc
+USER daylily
 
 EXPOSE 8914
 ENTRYPOINT ["/entrypoint.sh"]

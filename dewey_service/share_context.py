@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import re
 from contextlib import contextmanager
@@ -18,7 +19,13 @@ def current_share_audit_context() -> dict:
     value = _CONTEXT.get() or {}
     return {
         key: value[key]
-        for key in ("request_id", "trusted_tailnet", "public_recipient", "managed_origin")
+        for key in (
+            "request_id",
+            "trusted_tailnet",
+            "trusted_atlas_workload",
+            "public_recipient",
+            "managed_origin",
+        )
         if key in value
     }
 
@@ -28,15 +35,31 @@ def share_context_available() -> bool:
     from dewey_service.registry_access import current_principal
 
     actor = current_principal()
+    from dewey_service.atlas_commercial_delivery import current_grant
+    from dewey_service.qeo_source import current_target
+
+    qeo_source = bool(current_target())
+    delivery = current_grant()
+    verified_person = bool(actor and actor.email and actor.email_verified and not actor.service)
+    commercial = bool(
+        delivery and actor and actor.service and actor.subject == delivery[0].subject()
+    )
     return bool(
         value
-        and (value.get("trusted_tailnet") is True or value.get("public_recipient") is True)
         and value.get("managed_origin") is True
         and actor
         and actor.subject
-        and actor.email
-        and actor.email_verified
-        and not actor.service
+        and (
+            (
+                (value.get("trusted_tailnet") is True or value.get("public_recipient") is True)
+                and (qeo_source or verified_person)
+            )
+            or (
+                commercial
+                and not value.get("public_recipient")
+                and (value.get("trusted_tailnet") or value.get("trusted_atlas_workload"))
+            )
+        )
     )
 
 
@@ -148,12 +171,35 @@ class ManagedShareIngressMiddleware:
         managed_origin = (
             authority == urlsplit(application).netloc and origin in {None, application}
         ) or (content and origin in {None, application, "https://" + authority})
-        scope.setdefault("state", {})["trusted_tailnet"] = trusted
+        from dewey_service.atlas_commercial_delivery import is_delivery_route
+
+        workload = False
+        if (
+            managed_origin
+            and not public
+            and expected
+            and self.settings.share_trusted_proxy_peer
+            and peer
+            and peer[0] == self.settings.share_trusted_proxy_peer
+            and is_delivery_route(scope.get("method"), scope.get("path", ""))
+        ):
+            proof = headers.getlist("x-dewey-atlas-workload-assertion")
+            secret = hmac.new(
+                expected.encode("ascii"),
+                b"dewey.private-workload.atlas-commercial-deliveries/v1",
+                hashlib.sha256,
+            ).hexdigest()
+            workload = len(proof) == 1 and hmac.compare_digest(
+                proof[0].encode("latin-1"), secret.encode("ascii")
+            )
+        scope.setdefault("state", {})["trusted_atlas_workload"] = workload
+        scope["state"]["trusted_tailnet"] = trusted
         scope["state"]["public_recipient"] = public
         with share_context_context(
             {
                 "trusted_tailnet": trusted,
                 "public_recipient": public,
+                "trusted_atlas_workload": workload,
                 "managed_origin": managed_origin,
                 "request_id": str(uuid4()),
             }

@@ -74,7 +74,7 @@ def test_persisted_cache_ttl_rejects_boolean_out_of_range_and_text(service, ttl)
 def test_default_update_rejects_empty_or_unknown_configuration_before_write(service, changes):
     row = _defaults_row(service)
     original, calls = deepcopy(row.json_addl), len(service.backend.commits)
-    with pytest.raises(ValueError, match="Only share lifetime"):
+    with pytest.raises(ValueError, match="Only delivery lifetime"):
         service.update_registry_defaults(changes)
     assert row.json_addl == original
     assert len(service.backend.commits) == calls
@@ -84,8 +84,8 @@ def test_default_update_rejects_empty_or_unknown_configuration_before_write(serv
 @pytest.mark.parametrize(
     "changes,message",
     [
-        ({"share_lifetime_days": 0}, "Share lifetime exceeds"),
-        ({"share_lifetime_days": True}, "Share lifetime exceeds"),
+        ({"share_lifetime_days": 0}, "Global share lifetime edits are unsupported"),
+        ({"share_lifetime_days": True}, "Global share lifetime edits are unsupported"),
         ({"delivery_lifetime_seconds": 3601}, "Delivery lifetime must"),
         ({"delivery_lifetime_seconds": True}, "Delivery lifetime must"),
         ({"listing_cache_ttl_seconds": -1}, "Listing cache TTL must"),
@@ -100,7 +100,10 @@ def test_invalid_default_changes_preserve_native_policy_and_have_no_event(
     with pytest.raises(ValueError, match=message):
         service.update_registry_defaults(changes)
     assert row.json_addl == original and row.record_revision == revision
-    assert service.backend.external_locks == [("registry.defaults", "service_defaults")]
+    expected = (
+        [] if "share_lifetime_days" in changes else [("registry.defaults", "service_defaults")]
+    )
+    assert service.backend.external_locks == expected
     assert service.backend.instances.get(OPERATION_TEMPLATE, []) == []
 
 
@@ -109,12 +112,14 @@ def test_default_update_records_native_event_and_disables_cache_explicitly(servi
     invalidations = []
     storage.listing_cache = SimpleNamespace(invalidate=lambda: invalidations.append(True))
     changes = {
-        "share_lifetime_days": service.share_max_lifetime_days,
         "delivery_lifetime_seconds": 3600,
         "listing_cache_ttl_seconds": 0,
     }
     result = service.update_registry_defaults(changes)
-    assert result == changes == service.registry_defaults()
+    assert result == {**DEFAULTS, **changes}
+    persisted = service.registry_defaults()
+    assert persisted.pop("share_expiry_policy")["bounded_default_lifetime_days"] == 14
+    assert result == persisted
     assert invalidations == [True]
     events = service.backend.list_children(
         service.backend, parent=row, relationship_type="has_storage_operation"
@@ -271,7 +276,7 @@ def test_non_admin_share_search_rejects_recipient_private_property_filters(servi
         (replace(PERSON, email=""), "Fixture", 1),
         (PERSON, " ", 1),
         (PERSON, "Fixture", 0),
-        (PERSON, "Fixture", 31),
+        (PERSON, "Fixture", 366),
     ],
 )
 def test_personal_token_input_rejection_precedes_broker_or_native_write(
@@ -281,7 +286,7 @@ def test_personal_token_input_rejection_precedes_broker_or_native_write(
         pytest.fail("Invalid token input reached the identity broker")
 
     monkeypatch.setattr("dewey_service.recipient_identity.mint_personal_identity", unexpected)
-    with principal_context(actor), pytest.raises(ValueError, match="lifetime of 1..30 days"):
+    with principal_context(actor), pytest.raises(ValueError, match="lifetime of 1..365 days"):
         service.issue_registry_token(name=name, lifetime_days=days)
     assert service.backend.commits == []
     assert service.backend.instances == {}

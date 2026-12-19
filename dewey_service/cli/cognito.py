@@ -17,7 +17,7 @@ import typer
 from cli_core_yo import ccyo_out
 from cli_core_yo.runtime import get_context
 
-from dewey_service.cli._registry_v2 import REQUIRED_JSON, register_group_commands
+from dewey_service.cli._registry import REQUIRED_JSON, register_group_commands
 
 cognito_app = typer.Typer(help="Cognito helper commands")
 

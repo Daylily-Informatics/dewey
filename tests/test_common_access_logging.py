@@ -13,7 +13,7 @@ def test_common_access_log_payload_is_json(caplog) -> None:
             request_id="req-1",
             correlation_id="corr-1",
             auth_mode="cognito",
-            authorized_by_email="johnm@lsmc.com",
+            authorized_by_email="owner@staff.example.invalid",
         ),
         client=SimpleNamespace(host="127.0.0.1"),
         method="GET",
@@ -27,18 +27,18 @@ def test_common_access_log_payload_is_json(caplog) -> None:
         route_template="/api/v1/artifacts",
     )
 
-    with caplog.at_level(logging.INFO, logger="lsmc.access"):
+    with caplog.at_level(logging.INFO, logger="daylily.access"):
         _emit_access_log(payload)
 
     body = json.loads(
-        [record for record in caplog.records if record.name == "lsmc.access"][-1].getMessage()
+        [record for record in caplog.records if record.name == "daylily.access"][-1].getMessage()
     )
     assert body["event"] == "request_completed"
     assert body["request_id"] == "req-1"
     assert body["service_id"] == "dewey"
-    assert body["actor"] == "johnm@lsmc.com"
+    assert body["actor"] == "owner@staff.example.invalid"
     assert body["ai_agent_id"] is None
-    assert body["authorizing_human"] == "johnm@lsmc.com"
+    assert body["authorizing_human"] == "owner@staff.example.invalid"
     assert body["ip"] == "127.0.0.1"
     assert body["route_template"] == "/api/v1/artifacts"
     assert body["status"] == 200

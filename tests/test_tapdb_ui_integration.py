@@ -1,4 +1,4 @@
-"""Dewey auth and exact TapDB 10 mount contract, using the installed GUI/DAG factories."""
+"""Dewey auth and TapDB 18 mount contract, using the installed GUI/DAG factories."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from starlette.requests import Request
 
 from dewey_service.app import create_app
+from dewey_service.dag_auth import dedicated_dag_actor
 from dewey_service.integrations import tapdb_ui
 
 
@@ -18,8 +19,8 @@ def test_real_dag_v2_manifest_requires_scoped_auth_and_advertises_exact_paths(
     client, test_settings
 ):
     denied = client.get("/api/dag/manifest")
-    assert denied.status_code == 403
-    assert denied.json() == {"detail": "Dewey admin access required"}
+    assert denied.status_code == 401
+    assert denied.json() == {"detail": "Sign in to Dewey on Tailscale"}
     assert (
         client.get("/api/dag/manifest", headers={"Authorization": "Bearer token-123"}).status_code
         == 403
@@ -38,6 +39,10 @@ def test_real_dag_v2_manifest_requires_scoped_auth_and_advertises_exact_paths(
         "/api/dag/v2/search",
     }
     assert payload["features"]["outbound_fetch"] is False
+    # The new combined search routes are outside the existing read grant.
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/dag/combined/v1/capabilities", headers=headers).status_code == 403
+    assert client.post("/api/dag/combined/v1/search", headers=headers, json={}).status_code == 403
     for path in ("/api/dag/data", "/api/dag/search", "/api/dag/external"):
         assert client.get(path, headers={"Authorization": f"Bearer {token}"}).status_code == 403
 
@@ -102,7 +107,7 @@ def test_dag_session_auth_projects_stable_subject(monkeypatch, test_settings):
         asyncio.run(dependency(request, None))
 
 
-def test_dag_read_credential_is_limited_to_native_get_routes(test_settings):
+def test_dag_read_credential_is_limited_to_native_get_routes(test_settings, client):
     import asyncio
 
     token = "dewey_dag_test_only"
@@ -112,17 +117,29 @@ def test_dag_read_credential_is_limited_to_native_get_routes(test_settings):
     assert token not in test_settings.api_tokens()
     dependency = tapdb_ui.build_dag_auth_dependency(test_settings)
     credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
-    request = Request({"type": "http", "method": "GET", "path": "/api/dag/manifest", "headers": []})
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/dag/manifest",
+            "headers": [],
+            "app": client.app,
+        }
+    )
+    # The native dependency consumes middleware admission, never a raw reader token.
+    with pytest.raises(HTTPException) as denied:
+        asyncio.run(dependency(request, credentials))
+    assert denied.value.status_code == 401
+    request.state.dag_reader = dedicated_dag_actor(request, test_settings, token)
     assert asyncio.run(dependency(request, credentials)) == {"username": "dewey-dag-reader-test"}
-    bad = HTTPAuthorizationCredentials(scheme="Bearer", credentials="dewey_dag_wrong")
     with pytest.raises(HTTPException) as error:
-        asyncio.run(dependency(request, bad))
+        dedicated_dag_actor(request, test_settings, "dewey_dag_wrong")
     assert error.value.status_code == 401
     write_request = Request(
         {"type": "http", "method": "POST", "path": "/api/v1/objects", "headers": []}
     )
     with pytest.raises(HTTPException) as error:
-        asyncio.run(dependency(write_request, credentials))
+        dedicated_dag_actor(write_request, test_settings, token)
     assert error.value.status_code == 403
 
 
@@ -158,9 +175,9 @@ def test_gui_only_accepts_complete_authenticated_identity(monkeypatch):
 
 
 def test_dag_v2_data_routes_reject_anonymous_requests(client):
-    assert client.get("/api/dag/v2/data").status_code == 403
-    assert client.get("/api/dag/v2/search").status_code == 403
-    assert client.get("/api/dag/v2/object/persisted-object-test").status_code == 403
+    assert client.get("/api/dag/v2/data").status_code == 401
+    assert client.get("/api/dag/v2/search").status_code == 401
+    assert client.get("/api/dag/v2/object/persisted-object-test").status_code == 401
 
 
 def test_graph_uses_native_gui_and_preferences_require_browser_session(client, monkeypatch):

@@ -1,7 +1,7 @@
 """Real native PostgreSQL contracts; an explicit isolated, preinitialized database is required.
 
 Prerequisites: DEWEY_TEST_DATABASE_DSN and absolute DEWEY_TEST_TAPDB_CONFIG,
-with TapDB 11.0.9 schema/runtime principal and the Dewey repository templates
+with TapDB 19.0.3 schema/runtime principal and the Dewey repository templates
 installed by the supported lifecycle CLI. No production target is inferred.
 """
 
@@ -28,7 +28,8 @@ from dewey_service.share_context import share_context_context
 
 OWNER = Principal(
     subject="sharing-contract-owner",
-    email="owner@example.test",
+    email="sharing-fixture-owner@staff.example.invalid",
+    internal=True,
     roles=("ADMIN",),
     email_verified=True,
 )
@@ -58,6 +59,7 @@ def native_service_factory():
     from daylily_tapdb import InstanceFactory, TemplateManager
     from daylily_tapdb.cli.context import set_cli_context
     from daylily_tapdb.cli.db_config import get_db_config
+    from daylily_tapdb.issuance import profile_from_config
     from daylily_tapdb.web.runtime import get_db
 
     from dewey_service.service import DeweyService
@@ -92,6 +94,7 @@ def native_service_factory():
     def build():
         backend = object.__new__(TapDBBackend)
         backend.config_path = str(path)
+        backend.issuance_profile = profile_from_config(cfg)
         backend.settings = SimpleNamespace(
             auth_mode="external_broker",
             external_broker_handoff_exchange_url="https://login.example.test/auth/handoff/consume",
@@ -99,6 +102,7 @@ def native_service_factory():
         backend.connection = get_db(str(path))
         backend.connection.app_username = "sharing-contract-tests"
         backend.domain_code = cfg["domain_code"]
+        backend.tenant_id = str(cfg.get("tenant_id") or "")
         backend.templates = TemplateManager()
         backend.factory = InstanceFactory(backend.templates, domain_code=backend.domain_code)
         backend.observability = None
@@ -152,6 +156,8 @@ def artifact(service):
                 "artifact_identity_key": token,
             },
         )
+        assert obj.euid_spec_version == "2.0.0" and obj.euid_prefix == "DF"
+        assert obj.euid.count("-") == 2
         return obj.euid
 
 
@@ -160,11 +166,11 @@ def share(service, target):
         code, result = service.create_share(
             target_kind="artifact_object",
             target_euid=target,
-            expires_at=None,
             grants=[{"recipient_type": "email", "recipient": RECIPIENT.email}],
             idempotency_key=uuid4().hex,
         )
     assert code == 201
+    assert result["expires_at"] is not None  # External grants use the bounded service lifetime.
     return result["share_euid"]
 
 
@@ -338,18 +344,20 @@ def test_native_audit_reconciles_archive_report_http_and_preserved_history(nativ
     target = artifact(service)
     owner = Principal(
         subject="audit-owner-" + uuid4().hex,
-        email="audit-owner@example.test",
+        email="sharing-fixture-audit@staff.example.invalid",
+        internal=True,
         roles=("ADMIN",),
         email_verified=True,
     )
     euids = []
     with request_scope(owner):
-        for _ in range(3):
+        # The two external shares have bounded lifetimes. The untouched third
+        # share has an exact internal recipient and a verified internal creator.
+        for recipient in (RECIPIENT, RECIPIENT, OWNER):
             _, created = service.create_share(
                 target_kind="artifact_object",
                 target_euid=target,
-                expires_at=None,
-                grants=[{"recipient_type": "email", "recipient": RECIPIENT.email}],
+                grants=[{"recipient_type": "email", "recipient": recipient.email}],
                 idempotency_key=uuid4().hex,
             )
             euids.append(created["share_euid"])
@@ -413,8 +421,12 @@ def test_native_audit_reconciles_archive_report_http_and_preserved_history(nativ
             starts_at=(datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
             owner_subject=owner.subject,
         )
-        assert report["shares"]["total"] == report["shares"]["indefinite"] == 3
-        assert report["shares"]["duration_buckets"] == {"indefinite": 3}
+        assert report["shares"]["total"] == 3
+        assert report["shares"]["indefinite"] == 1
+        assert report["shares"]["duration_buckets"] == {
+            "indefinite": 1,
+            "over_7_up_to_30_days": 2,
+        }
         assert report["shares"]["current_lifecycle_counts"] == {"active": 3}
         assert report["shares"]["never_accessed"] == 1
         assert report["coverage"]["historical_legacy"]["total"] == 1
@@ -470,7 +482,6 @@ def test_native_continuation_rejects_changed_location(native_service_factory):
             target_kind="mixed_set",
             targets=[{"target_kind": "artifact_object", "target_euid": t} for t in targets],
             grants=[{"recipient_type": "email", "recipient": RECIPIENT.email}],
-            expires_at=None,
             idempotency_key=uuid4().hex,
         )
     with request_scope(RECIPIENT):

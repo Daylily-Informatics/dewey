@@ -12,7 +12,7 @@ from cli_core_yo.registry import CommandRegistry
 import dewey_service.cli.cognito as cognito_cli
 import dewey_service.cli.quality as quality_cli
 import dewey_service.cli.tapdb as tapdb_cli
-from dewey_service.cli._registry_v2 import REQUIRED, REQUIRED_JSON, REQUIRED_MUTATING
+from dewey_service.cli._registry import REQUIRED, REQUIRED_JSON, REQUIRED_MUTATING
 from dewey_service.integrations.tapdb_runtime import TapDBRuntimeError
 
 

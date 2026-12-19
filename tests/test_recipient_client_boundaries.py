@@ -1,6 +1,8 @@
 """Private Login responses cannot silently authorize a changed or unavailable identity."""
 
+import json
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 from types import SimpleNamespace
 
 import httpx
@@ -17,6 +19,8 @@ from tests.test_storage_unit import _client, _FakeS3Backend
 def settings(**changes):
     return SimpleNamespace(
         **{
+            "_recipient_http_lock": Lock(),
+            "_recipient_http_client": None,
             "external_broker_identity_url": "https://login.example.test/api/identity",
             "external_broker_identity_mint_url": "https://login.example.test/api/mint",
             "external_broker_identity_revoke_url": "https://login.example.test/api/revoke",
@@ -48,29 +52,24 @@ def binding(**changes):
 def transport(monkeypatch, status=200, result=None, error=None):
     calls = []
 
-    class Client:
-        def __init__(self, **kwargs):
-            assert kwargs == {"timeout": 10, "follow_redirects": False, "verify": True}
+    original = httpx.Client
 
-        def __enter__(self):
-            return self
+    def send(request):
+        assert "cookie" not in request.headers
+        calls.append(
+            (str(request.url), {"headers": request.headers, "json": json.loads(request.content)})
+        )
+        if error:
+            raise error
+        if isinstance(result, Exception):
+            return httpx.Response(status, content=b"invalid")
+        return httpx.Response(status, json=result)
 
-        def __exit__(self, *args):
-            pass
+    def create(**kwargs):
+        assert kwargs == {"timeout": 10, "follow_redirects": False, "verify": True}
+        return original(transport=httpx.MockTransport(send), cookies={"old": "previous"}, **kwargs)
 
-        def post(self, endpoint, **kwargs):
-            calls.append((endpoint, kwargs))
-            if error:
-                raise error
-
-            def read():
-                if isinstance(result, Exception):
-                    raise result
-                return result
-
-            return SimpleNamespace(status_code=status, json=read)
-
-    monkeypatch.setattr(identity.httpx, "Client", Client)
+    monkeypatch.setattr(identity.httpx, "Client", create)
     return calls
 
 
@@ -164,7 +163,7 @@ def test_binding_exact_match_mint_kind_and_confirmed_revocation(monkeypatch):
         == result
     )
     assert calls[0][1]["json"] == {"grant_id": "fixture-binding", "revision": 2}
-    assert calls[0][1]["headers"]["X-LSMC-Service-ID"] == "dewey"
+    assert calls[0][1]["headers"]["X-DAYLILY-Service-ID"] == "dewey"
     for grant_id, revision in [
         ("", 2),
         ("fixture-binding", 0),

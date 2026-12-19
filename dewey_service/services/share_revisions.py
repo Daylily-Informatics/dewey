@@ -41,7 +41,36 @@ def normalize_slug(value):
 
 
 class ShareRevisionMixin:
-    def _validate_report_selection(self, policy, members):
+    def _validate_report_selection(self, policy, members, *, session=None):
+        from dewey_service.multiqc_bundle import saved_bundle
+
+        by_euid = {member.euid: member for member in members}
+        if policy.get("read_mode") == "locked":
+            from dewey_service.file_versions import versioned
+
+            for item in members:
+                snapshot = normalize_instance_payload(item)
+                if not versioned(snapshot):
+                    raise ValueError(
+                        "Locked shares require explicit S3 file versions for every member"
+                    )
+                if (snapshot.get("report_bundle") or {}).get("mode") == "bundle":
+                    raise ValueError(
+                        "Locked reports require exact versions of the entrypoint and every asset"
+                    )
+        for euid, bundle in policy.get("report_bundles", {}).items():
+            if (
+                euid not in by_euid
+                or saved_bundle(normalize_instance_payload(by_euid[euid])) != bundle
+            ):
+                raise ValueError(
+                    "Share report configuration must match the validated registered bundle"
+                )
+            payload = normalize_instance_payload(by_euid[euid])
+            for path in [bundle["entrypoint"], *bundle["required_assets"]]:
+                self.require_storage_access(
+                    payload["bucket"], bundle["root_key"] + path, action="download", session=session
+                )
         if policy["content_mode"] != "www":
             return
         from dewey_service.services.share_policy import selected
@@ -56,7 +85,7 @@ class ShareRevisionMixin:
                 raise ValueError(
                     "A multi-target WWW entrypoint must begin with its persisted target EUID"
                 )
-        member = self._artifact_member_from_instance(target)
+        member = self._artifact_member_from_instance(target, bundle_policy=policy)
         if member["target_kind"] == "artifact_object":
             if path != member["filename"] or policy["report_bundle_root"]:
                 raise ValueError(
@@ -163,49 +192,70 @@ class ShareRevisionMixin:
             )
         return scope
 
-    def _assert_share_delegation(self, session, members):
-        """Check the creator's targets and registered protected descendants once, never the recipient's ACL."""
+    @staticmethod
+    def _delegation_coordinates(member):
         from daylily_tapdb import generic_instance
         from sqlalchemy import and_, func, literal, or_
 
+        data = normalize_instance_payload(member)
+        key = data["key"]
+        if data.get("storage_kind") == "prefix" and key:
+            key = key.rstrip("/") + "/"
+        coordinate = generic_instance.json_addl
+        registered_prefix = func.rtrim(coordinate["key"].astext, "/") + "/"
+        conditions = [
+            coordinate["key"].astext == key,
+            and_(
+                coordinate["storage_kind"].astext == "prefix",
+                or_(
+                    coordinate["key"].astext == "",
+                    func.left(literal(key), func.length(registered_prefix)) == registered_prefix,
+                ),
+            ),
+        ]
+        if data.get("storage_kind") == "prefix":
+            conditions.append(func.left(coordinate["key"].astext, len(key)) == key)
+        return and_(
+            coordinate["storage_backend"].astext == "s3",
+            coordinate["bucket"].astext == data["bucket"],
+            or_(*conditions),
+        )
+
+    def _assert_delegation_policy(self, session, row, policies):
+        if len(policies) != 1:
+            raise HTTPException(503, "Registered target lacks a unique delegation policy")
+        if normalize_instance_payload(policies[0]).get("explicit_restriction"):
+            require_record(self.backend, session, row, "share")
+
+    def _assert_share_delegation(self, session, members):
+        """Check the creator's targets and registered protected descendants, never the recipient's ACL."""
         for member in members:
             require_record(self.backend, session, member, "share")
-            data = normalize_instance_payload(member)
-            key = data["key"]
-            if data.get("storage_kind") == "prefix" and key:
-                key = key.rstrip("/") + "/"
-            coordinate = generic_instance.json_addl
-            registered_prefix = func.rtrim(coordinate["key"].astext, "/") + "/"
-            conditions = [
-                coordinate["key"].astext == key,
-                and_(
-                    coordinate["storage_kind"].astext == "prefix",
-                    or_(
-                        coordinate["key"].astext == "",
-                        func.left(literal(key), func.length(registered_prefix))
-                        == registered_prefix,
-                    ),
-                ),
-            ]
-            if data.get("storage_kind") == "prefix":
-                conditions.append(func.left(coordinate["key"].astext, len(key)) == key)
             rows = (
                 self._registry_query(session, scopes=("artifact",), authorize=False)
-                .filter(
-                    coordinate["storage_backend"].astext == "s3",
-                    coordinate["bucket"].astext == data["bucket"],
-                    or_(*conditions),
-                )
+                .filter(self._delegation_coordinates(member))
                 .all()
             )
             for row in rows:
                 policies = self.backend.list_children(
                     session, parent=row, relationship_type="registry_policy"
                 )
-                if len(policies) != 1:
-                    raise HTTPException(503, "Registered target lacks a unique delegation policy")
-                if normalize_instance_payload(policies[0]).get("explicit_restriction"):
-                    require_record(self.backend, session, row, "share")
+                self._assert_delegation_policy(session, row, policies)
+
+    def _assert_commercial_file_delegation(self, session, members):
+        """The exact files are locked and share-authorized. Apply their full delegation scopes together."""
+        from sqlalchemy import or_
+
+        rows = (
+            self._registry_query(session, scopes=("artifact",), authorize=False)
+            .filter(or_(*(self._delegation_coordinates(member) for member in members)))
+            .all()
+        )
+        policies = self.backend.list_children_many(
+            session, parents=rows, relationship_type="registry_policy"
+        )
+        for row in rows:
+            self._assert_delegation_policy(session, row, policies[row.uid])
 
     def claim_share_slug(self, share_euid, slug, *, policy_revision):
         self._require_sharing()
@@ -341,7 +391,7 @@ class ShareRevisionMixin:
                         targets.update(t.euid for t in self._grant_targets(session, grant))
                 scope_members = self._share_members(session, share)
                 members = [
-                    self._artifact_member_from_instance(t)
+                    self._artifact_member_from_instance(t, bundle_policy=data)
                     for t in scope_members
                     if t.euid in targets
                 ]
@@ -353,6 +403,7 @@ class ShareRevisionMixin:
                     "policy_revision": data["policy_revision"],
                     "activation_generation": data.get("activation_generation", 0),
                     "content_mode": data["content_mode"],
+                    "read_mode": data.get("read_mode"),
                     "report_entrypoint": data.get("report_entrypoint"),
                     "report_bundle_root": data.get("report_bundle_root", ""),
                     "expires_at": data["expires_at"],

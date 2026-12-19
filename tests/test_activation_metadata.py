@@ -20,7 +20,7 @@ def test_activate_uses_bare_environment_contract() -> None:
     assert "export DATABASE_TARGET=" not in activate_script
     assert 'export DEWEY_DEPLOYMENT_CODE="' in activate_script
     assert 'export DEPLOYMENT_CODE="' in activate_script
-    assert 'export LSMC_DEPLOYMENT_CODE="' in activate_script
+    assert 'export DAYLILY_DEPLOYMENT_CODE="' in activate_script
     assert "export DEWEY_ACTIVE=1" in activate_script
     assert 'export DEWEY_PROJECT_ROOT="$DEWEY_ROOT"' in activate_script
     assert "unset MERIDIAN_DOMAIN_CODE" in deactivate_script

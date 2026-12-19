@@ -10,10 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-SCRIPT = (
-    Path(__file__).resolve().parents[1]
-    / "docs/plans/20260911T070000Z_dewey_application_acceptance.py"
-)
+SCRIPT = Path(__file__).with_name("acceptance_capsule.py")
 SPEC = importlib.util.spec_from_file_location("dewey_acceptance_capsule", SCRIPT)
 assert SPEC and SPEC.loader
 capsule = importlib.util.module_from_spec(SPEC)

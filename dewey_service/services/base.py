@@ -7,9 +7,11 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
+from itertools import batched
 from typing import Any
 from urllib.parse import quote
 
+from daylily_tapdb.euid import binding_spec_version
 from itsdangerous import URLSafeTimedSerializer
 
 from dewey_service.literature import LiteratureUnavailableError
@@ -56,11 +58,6 @@ class BaseDeweyService:
         literature_adapter: Any | None = None,
         literature_allowed_domains: set[str] | None = None,
         literature_request_timeout_seconds: int = 10,
-        qeo_ingest_url: str = "",
-        qeo_api_token: str = "",
-        qeo_consumer_group: str = "",
-        qeo_timeout_seconds: int = 10,
-        qeo_ca_bundle_path: str = "",
         cloudfront_signer: Any | None = None,
         requester_pays_buckets: set[str] | None = None,
         share_approved_origins: list[str] | None = None,
@@ -81,11 +78,6 @@ class BaseDeweyService:
             if str(item or "").strip()
         }
         self.literature_request_timeout_seconds = max(1, int(literature_request_timeout_seconds))
-        self.qeo_ingest_url = str(qeo_ingest_url or "").strip().rstrip("/")
-        self.qeo_api_token = str(qeo_api_token or "").strip()
-        self.qeo_consumer_group = str(qeo_consumer_group or "").strip()
-        self.qeo_timeout_seconds = max(1, int(qeo_timeout_seconds or 10))
-        self.qeo_ca_bundle_path = str(qeo_ca_bundle_path or "").strip()
         self.cloudfront_signer = cloudfront_signer
         self.requester_pays_buckets = {
             str(item or "").strip()
@@ -135,6 +127,16 @@ class BaseDeweyService:
     def _require_storage(self) -> S3StorageClient:
         if self.storage is None:
             raise RuntimeError("Storage operations are not configured for Dewey")
+        from dewey_service import atlas_manifests, atlas_session_records
+
+        self.storage.private_manifest_location = (
+            self.managed_storage_bucket,
+            atlas_manifests.prefix(self),
+        )
+        self.storage.private_session_record_location = (
+            self.managed_storage_bucket,
+            atlas_session_records.prefix(self),
+        )
         self.storage.authorization = self.require_storage_access
         return self.storage
 
@@ -156,13 +158,19 @@ class BaseDeweyService:
         return cleaned
 
     def list_anomalies(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        items, _ = self.anomaly_inventory(limit=limit)
+        return items
+
+    def anomaly_inventory(self, *, limit: int) -> tuple[list[dict[str, Any]], bool]:
+        """Return a bounded page and whether more authorized rows remain."""
+        limit = max(1, min(limit, 2000))
         with self.backend.session_scope(commit=False) as session:
             rows = self.backend.list_by_template(
                 session,
                 template_code=ANOMALY_TEMPLATE,
-                limit=max(1, min(limit, 2000)),
+                limit=limit + 1,
             )
-            payloads = [self._anomaly_response(item) for item in rows]
+            payloads = [self._anomaly_response(item) for item in rows[:limit]]
             severity_rank = {
                 "critical": 0,
                 "high": 1,
@@ -177,7 +185,7 @@ class BaseDeweyService:
                     str(item.get("anomaly_id") or ""),
                 )
             )
-            return payloads
+            return payloads, len(rows) > limit
 
     def get_anomaly(self, anomaly_id: str) -> dict[str, Any]:
         clean_id = str(anomaly_id or "").strip()
@@ -245,13 +253,20 @@ class BaseDeweyService:
         is_terminal = bool(is_terminal_raw) if storage_kind == "prefix" else True
         return {
             "artifact_euid": artifact_instance.euid,
+            "kind": storage_kind,
+            "euid_spec_version": binding_spec_version(artifact_instance.euid_spec_version),
             "artifact_type": str(payload.get("artifact_type") or ""),
+            "tenant_id": str(artifact_instance.tenant_id)
+            if artifact_instance.tenant_id is not None
+            else None,
             "storage_kind": storage_kind,
             "node_kind": node_kind,
             "storage_backend": str(payload.get("storage_backend") or ""),
             "bucket": str(payload.get("bucket") or ""),
             "key": str(payload.get("key") or ""),
             "version_id": payload.get("version_id"),
+            "namespace": payload.get("namespace"),
+            "registration_evidence": payload.get("registration_evidence", {}),
             "location_revision": int(payload.get("location_revision", 1)),
             "size": payload.get("size"),
             "checksums": dict(payload.get("checksums") or {}),
@@ -307,7 +322,7 @@ class BaseDeweyService:
             "redacted_context": dict(payload.get("redacted_context") or {}),
             "recommended_action": payload.get("recommended_action"),
             "source_view_url": f"/ui/anomalies/{instance.euid}",
-            "created_at": str(payload.get("created_at") or utc_now_iso()),
+            "created_at": payload.get("created_at", instance.created_dt.isoformat()),
         }
 
     def _artifact_set_response(self, session, artifact_set_instance) -> dict[str, Any]:
@@ -323,6 +338,11 @@ class BaseDeweyService:
         artifact_euids = [member.euid for member in members]
         return {
             "artifact_set_euid": artifact_set_instance.euid,
+            "kind": "set",
+            "euid_spec_version": binding_spec_version(artifact_set_instance.euid_spec_version),
+            "tenant_id": str(artifact_set_instance.tenant_id)
+            if artifact_set_instance.tenant_id
+            else None,
             "artifact_set_type": str(payload.get("artifact_set_type") or ""),
             "label": payload.get("label"),
             "description": payload.get("description"),
@@ -337,6 +357,8 @@ class BaseDeweyService:
         payload = normalize_instance_payload(instance)
         result = {
             "share_euid": instance.euid,
+            "euid_spec_version": binding_spec_version(instance.euid_spec_version),
+            "tenant_id": str(instance.tenant_id) if instance.tenant_id else None,
             "audience": payload.get("audience"),
             "target_kind": payload.get("target_kind"),
             "target_euid": payload.get("target_euid"),
@@ -443,41 +465,52 @@ class BaseDeweyService:
         if not isinstance(response, dict):
             raise DeweyConflictError("Invalid stored idempotent response payload")
 
-        # Cached receipts keep their historical bytes but never bypass current access.
-        def authorize_receipt(value):
-            if isinstance(value, dict):
-                for key, item in value.items():
-                    if key in {"artifact_euid", "artifact_set_euid"} and isinstance(item, str):
-                        self._registry_record(session, item)
-                    elif key == "share_euid" and isinstance(item, str):
-                        if (
-                            self.backend.find_by_euid(
-                                session, template_code=SHARE_TEMPLATE, euid=item
-                            )
-                            is None
-                        ):
-                            raise DeweyNotFoundError("Receipt target is not visible")
-                    elif key in {
-                        "external_object_euid",
-                        "external_object_relation_euid",
-                    } and isinstance(item, str):
-                        code = (
-                            EXTERNAL_OBJECT_TEMPLATE
-                            if key == "external_object_euid"
-                            else EXTERNAL_OBJECT_RELATION_TEMPLATE
-                        )
-                        if (
-                            self.backend.find_by_euid(session, template_code=code, euid=item)
-                            is None
-                        ):
-                            raise DeweyNotFoundError("Receipt external reference is not visible")
-                    elif isinstance(item, (dict, list)):
-                        authorize_receipt(item)
-            elif isinstance(value, list):
-                for item in value:
-                    authorize_receipt(item)
+        # Collect each typed reference once, preserving the native alias/share
+        # authorization for any artifact without direct registry visibility.
+        record_ids = {}
+        typed = {}
+        templates = {
+            "share_euid": SHARE_TEMPLATE,
+            "external_object_euid": EXTERNAL_OBJECT_TEMPLATE,
+            "external_object_relation_euid": EXTERNAL_OBJECT_RELATION_TEMPLATE,
+        }
 
-        authorize_receipt(response)
+        def collect(value):
+            if isinstance(value, list):
+                for item in value:
+                    collect(item)
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    if isinstance(item, str) and key in {"artifact_euid", "artifact_set_euid"}:
+                        record_ids[item] = None
+                    elif isinstance(item, str) and key in templates:
+                        typed.setdefault(templates[key], set()).add(item)
+                    elif isinstance(item, (dict, list)):
+                        collect(item)
+
+        collect(response)
+        if record_ids:
+            self._authorize_receipt_records(session, record_ids)
+        from daylily_tapdb import generic_instance
+
+        for code, ids in typed.items():
+            query = self.backend._template_query(session, template_code=code, batch_ancestors=True)
+            visible = set()
+            if query is not None:
+                for batch in batched(ids, 500):
+                    visible.update(
+                        row[0]
+                        for row in query.with_entities(generic_instance.euid).filter(
+                            generic_instance.euid.in_(batch)
+                        )
+                    )
+            if visible != ids:
+                message = (
+                    "Receipt target is not visible"
+                    if code == SHARE_TEMPLATE
+                    else "Receipt external reference is not visible"
+                )
+                raise DeweyNotFoundError(message)
         return IdempotencyReplay(status_code=status_code, response=dict(response))
 
     def _store_idempotency(
@@ -502,11 +535,17 @@ class BaseDeweyService:
         )
         if existing is not None:
             return
+        from dewey_service import atlas_session_records
+        from dewey_service.atlas_documents import registration_context_value
+        from dewey_service.atlas_manifests import record_fields
+
         self.backend.create_instance(
             session,
             template_code=IDEMPOTENCY_TEMPLATE,
             name=lookup,
             json_addl={
+                **record_fields(registration_context_value()),
+                **atlas_session_records.record_fields(registration_context_value()),
                 "operation": operation,
                 "idempotency_key": clean_key,
                 "idempotency_lookup_key": lookup,

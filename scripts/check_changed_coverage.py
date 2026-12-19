@@ -112,10 +112,23 @@ def main(argv=None):
     for source in args.source:
         if Path(source).is_absolute() or ".." in Path(source).parts or source.startswith("-"):
             parser.error("Source scopes must be repository-relative paths")
-    baseline = git(root, "rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}").strip()
     suffix = ".py" if args.format == "python" else ".js"
-    changes = changed_lines(git(root, "diff", "--no-ext-diff", "--no-renames", "--unified=0",
-                                baseline, "--", *args.source), suffix=suffix)
+    if args.baseline == "0" * 40:
+        # GitHub sends a null before-SHA on a new branch. Every tracked line is new.
+        baseline = None
+        changes = {
+            name: set(range(1, len((root / name).read_text().splitlines()) + 1))
+            for name in git(root, "ls-files", "--", *args.source).splitlines()
+            if name.endswith(suffix)
+        }
+    else:
+        baseline = git(
+            root, "rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}"
+        ).strip()
+        changes = changed_lines(
+            git(root, "diff", "--no-ext-diff", "--no-renames", "--unified=0", baseline, "--", *args.source),
+            suffix=suffix,
+        )
     for name in git(root, "ls-files", "--others", "--exclude-standard", "--", *args.source).splitlines():
         if name.endswith(suffix):
             changes[name] = set(range(1, len((root / name).read_text().splitlines()) + 1))

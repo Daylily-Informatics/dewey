@@ -19,10 +19,10 @@ AWS_PROFILE_REQUIRED_MESSAGE = (
     "AWS profile is required; set --profile, DEWEY_AWS_PROFILE, aws.profile, or AWS_PROFILE."
 )
 DEFAULT_COGNITO_ALLOWED_EMAIL_DOMAINS = (
-    "lsmc.com",
-    "lsmc.bio",
-    "lsmc.life",
-    "daylilyinformatics.com",
+    "staff.example.invalid",
+    "services.example.invalid",
+    "science.example.invalid",
+    "operator.example.invalid",
 )
 
 
@@ -62,7 +62,7 @@ def build_default_config_template(
     deployment = _sanitize_deployment_code(
         os.environ.get("DEWEY_DEPLOYMENT_CODE")
         or os.environ.get("DEPLOYMENT_CODE")
-        or os.environ.get("LSMC_DEPLOYMENT_CODE")
+        or os.environ.get("DAYLILY_DEPLOYMENT_CODE")
     )
     tapdb_config_path = DEFAULT_TAPDB_CONFIG_DIR / "dewey" / "dewey" / "tapdb-config.yaml"
     bucket = str(managed_storage_bucket or "").strip()
@@ -110,35 +110,27 @@ auth:
     user_pool_id: us-west-2_example
     region: us-west-2
     allowed_email_domains:
-      - lsmc.com
-      - lsmc.bio
-      - lsmc.life
-      - daylilyinformatics.com
-    default_tenant_id: 00000000-0000-0000-0000-000000000000
+      - staff.example.invalid
+      - services.example.invalid
+      - science.example.invalid
+      - operator.example.invalid
     auto_provision_allowed_domains:
-      - lsmc.com
+      - staff.example.invalid
     group_role_map:
       platform-admin: ADMIN
       dewey-admin: ADMIN
       dewey-readwrite: READ_WRITE
       dewey-readonly: READ_ONLY
-      lsmc:global-admin: ADMIN
-      lsmc:internal-user: READ_WRITE
-      lsmc:dewey:admin: ADMIN
-      lsmc:dewey:readwrite: READ_WRITE
-      lsmc:dewey:readonly: READ_ONLY
+      daylily:global-admin: ADMIN
+      daylily:internal-user: READ_WRITE
+      daylily:dewey:admin: ADMIN
+      daylily:dewey:readwrite: READ_WRITE
+      daylily:dewey:readonly: READ_ONLY
 
 # Default-off; retain an empty allowlist until an approved service principal exists.
 labcore_owner:
   api_enabled: false
   service_principals: []
-
-qeo:
-  ingest_url: ""
-  api_token: ""
-  consumer_group: ""
-  timeout_seconds: 10
-  ca_bundle_path: ""
 
 database:
   backend: tapdb
@@ -147,6 +139,8 @@ database:
   namespace: dewey
   owner_repo_name: dewey
   domain_code: Z
+  # Reserved M requires the approved issuer's profile, supplied separately.
+  issuance_profile_path: ""
   domain_registry_path: {DEFAULT_TAPDB_DOMAIN_REGISTRY_PATH}
   prefix_ownership_registry_path: {DEFAULT_TAPDB_PREFIX_OWNERSHIP_REGISTRY_PATH}
   env: dev
@@ -171,9 +165,26 @@ deployment:
 
 network:
   allowed_hosts: []
+  allowed_domain_suffixes: []
+
+# Exact domain for staff-only operations. Registry visibility uses its own list.
+registry:
+  staff_domain: ""
+  internal_domains: []
+
+# Only configured integrations use these destinations.
+qeo_source_share_domains: []
+owy_replay_host: ""
+owy_replay_directory: ""
+
+# Bind each service to its Login tenant and declare any authorized local producers.
+registry_service_principals: {{}}
+local_storage_namespaces: {{}}
 
 # Explicit sharing authority must be prepared before starting recipient ingress.
 share:
+  # Exact domains eligible for indefinite sharing. Empty means finite shares only.
+  internal_domains: []
   approved_origins: []
   trusted_proxy_peer: ""
   ingress_assertion_header: X-Dewey-Tailnet-Assertion
@@ -194,6 +205,6 @@ def _sanitize_deployment_code(value: str) -> str:
     if not cleaned:
         raise RuntimeError(
             "Dewey deployment code is required. Set DEWEY_DEPLOYMENT_CODE, "
-            "DEPLOYMENT_CODE, or LSMC_DEPLOYMENT_CODE before generating config."
+            "DEPLOYMENT_CODE, or DAYLILY_DEPLOYMENT_CODE before generating config."
         )
     return cleaned
